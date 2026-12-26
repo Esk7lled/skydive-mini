@@ -680,10 +680,10 @@ class Launcher:
         skip = {"windows", "$recycle.bin", "system volume information",
                 "windowsapps", "node_modules"}
         found = []
-        t0 = time.time()
+        t0 = time.monotonic()
         try:
             for root_dir, dirs, files in os.walk("C:\\", topdown=True):
-                if time.time() - t0 > 60 or len(found) >= 300:
+                if time.monotonic() - t0 > 60 or len(found) >= 300:
                     break
                 dirs[:] = [d for d in dirs
                            if d.lower() not in skip and not d.startswith(".")]

@@ -519,8 +519,8 @@ class InputGuard:
                 # posting WM_QUIT to thread 0 (which would quit the wrong
                 # thread or silently do nothing, leaving the hook pumping).
                 tid = self._thread_id
-                deadline = time.time() + 1.0
-                while tid == 0 and time.time() < deadline:
+                deadline = time.monotonic() + 1.0
+                while tid == 0 and time.monotonic() < deadline:
                     time.sleep(0.01)
                     tid = self._thread_id
                 if tid:
@@ -611,14 +611,14 @@ def activate_app_window(target: str, before, timeout: float = 3.0) -> bool:
       1. A NEW visible titled window appeared  -> activate it.
       2. Otherwise a window whose process name matches the target -> activate.
     Returns True if a window was activated. Best-effort everywhere."""
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
     target_base = ""
     try:
         target_base = os.path.basename(target).lower().rsplit(".", 1)[0]
     except Exception:  # noqa: BLE001
         target_base = ""
 
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         wins = list_visible_windows()
         new = [w for w in wins if w[0] not in before]
         if new:

@@ -163,7 +163,7 @@ class EscKiller:
 
     def _on_key(self, e) -> None:
         if e.name == "esc":
-            now = time.time()
+            now = time.monotonic()
             if now - self.last_esc < 1.0:
                 self.overlay.request_stop()
             self.last_esc = now
@@ -591,7 +591,7 @@ def run_instant_task(task: str, ctx: actions.Context, overlay, *, speak=False) -
                 overlay.post_status(f"FAIL: {result}", severity="error")
                 return True
             if parsed.verb == "scroll" and not (ctx.dry_run or ctx.guide):
-                overlay._last_scroll = (time.time(), parsed.args["dy"])
+                overlay._last_scroll = (time.monotonic(), parsed.args["dy"])
             overlay.post_status(result[:160], severity="success")
             if speak:
                 import voice
@@ -890,7 +890,7 @@ def _run_task(args, overlay, ctx):
         prev_hash = cur_hash
 
         # 2. Decide
-        t_decide = time.time()
+        t_decide = time.monotonic()
         user_text = ""
         if not args.mock:
             # Dimensions of the image the model actually sees (possibly
@@ -1060,7 +1060,7 @@ def _run_task(args, overlay, ctx):
             break
 
         # Compatibility mode retains the previous inter-response delay.
-        if not adaptive and time.time() - t_decide < 2.0 and not screen_changed:
+        if not adaptive and time.monotonic() - t_decide < 2.0 and not screen_changed:
             overlay.stop_event.wait(args.action_delay)
 
     if overlay.stop_event.is_set():

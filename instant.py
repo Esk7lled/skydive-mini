@@ -184,7 +184,7 @@ def match(text: str, *, last_scroll: "tuple[float, int] | None" = None,
     # --- again: repeat the last scroll within 15 s ---
     if _REPEAT.match(low) and last_scroll:
         t, dy = last_scroll
-        if time.time() - t <= REPEAT_WINDOW_S:
+        if time.monotonic() - t <= REPEAT_WINDOW_S:
             scale = 0.5 if "little" in low or "tiny" in low or "bit" in low \
                 else 1.0
             px, py = _pointer()
