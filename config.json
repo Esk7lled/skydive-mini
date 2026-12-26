@@ -1,0 +1,17 @@
+{
+  "base_url": "http://localhost:1234/v1",
+  "model": "qwen4-35b-a3b",
+  "api_key": "not-needed",
+  "max_image_width": 1280,
+  "max_steps": 30,
+  "action_delay": 0.4,
+  "history_size": 8,
+  "mode": "background",
+  "confirmations": true,
+  "stt": "whisper",
+  "whisper_model": "base",
+  "language": "en",
+  "agent_cursor": true,
+  "learn_mode": true,
+  "window_geometry": "680x540+200+120"
+}

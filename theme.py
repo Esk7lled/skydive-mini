@@ -1,0 +1,68 @@
+"""Shared colour palette for Skydive-mini.
+
+One source of truth so the launcher window, the blob overlay and the
+status bar stay visually consistent. Import from here instead of
+hardcoding hex strings anywhere else.
+"""
+
+# ---- core surfaces ----
+BG = "#0b0b10"        # window background
+SURFACE = "#16161d"   # cards / panels
+INPUT = "#18181b"     # entries / text boxes
+FG = "#e4e4e7"        # primary text
+MUTED = "#a1a1aa"     # secondary text
+DIM = "#71717a"        # hints (raised from #52525b for WCAG AA contrast)
+ZINC = "#3f3f46"      # neutral buttons (caret etc.)
+
+# ---- semantic colours ----
+ACCENT = "#7dd3fc"    # cyan accent (titles, listening)
+GREEN = "#14532d"     # start / success
+RED = "#7f1d1d"       # stop / danger
+BLUE = "#1e3a8a"      # action buttons
+
+# hover variants (lighter than their base)
+GREEN_HI = "#1d6b3d"
+RED_HI = "#a12626"
+BLUE_HI = "#2a4cb0"
+ACCENT_HI = "#a5e2fd"
+
+# status-text colours (readable on BG)
+RED_TEXT = "#fca5a5"
+GREEN_TEXT = "#86efac"
+AMBER_TEXT = "#fcd34d"
+
+FONT = "Consolas"
+
+
+def _rgb(hex_color: str) -> tuple:
+    h = hex_color.lstrip("#")
+    return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+
+def _hex(r: int, g: int, b: int) -> str:
+    return f"#{max(0, min(255, r)):02x}{max(0, min(255, g)):02x}" \
+           f"{max(0, min(255, b)):02x}"
+
+
+def lighten(hex_color: str, amount: float = 0.25) -> str:
+    """Blend a colour toward white by `amount` (0..1)."""
+    r, g, b = _rgb(hex_color)
+    return _hex(int(r + (255 - r) * amount),
+                int(g + (255 - g) * amount),
+                int(b + (255 - b) * amount))
+
+
+def mix(hex_a: str, hex_b: str, t: float) -> str:
+    """Linear interpolation between two colours; t=0 -> a, t=1 -> b."""
+    ra, ga, ba = _rgb(hex_a)
+    rb, gb, bb = _rgb(hex_b)
+    return _hex(int(ra + (rb - ra) * t),
+                int(ga + (gb - ga) * t),
+                int(ba + (bb - ba) * t))
+
+
+# ---- blob animation ramps (derived from the semantic colours so the
+# blob and the launcher never drift apart) ----
+LISTEN_RAMP = [mix(ACCENT, "#ffffff", t) for t in (0.45, 0.25, 0.0, 0.2, 0.4)]
+SPEAK_RAMP = [mix(BLUE, "#ffffff", t) for t in (0.45, 0.25, 0.0, 0.2, 0.4)]
+IDLE_RAMP = [mix(BLUE, ACCENT, t) for t in (0.5, 0.35, 0.2, 0.1, 0.0)]

@@ -1,0 +1,81 @@
+# Changelog
+
+All notable changes to Skydive-mini are documented here.
+
+## [Unreleased] — voice feel, testing & robustness pass
+
+### Added
+- **Barge-in** — talk over the agent's voice and the TTS stops and listens
+  to you instead (energy watchdog + generation counter; `barge_in` setting,
+  toggleable in Settings). Sentence-granular interruption, no new deps.
+- **Echo guard** — transcripts of the agent's own voice leaking through the
+  speakers are dropped instead of being treated as new instructions.
+- **UI sounds (off by default)** — chime on task done, low tone on failure
+  (`sounds` setting, toggleable in Settings; built-in beeps, no audio deps).
+- **`--selftest` flag** — headless test suite: command parser, app/website
+  resolver, coordinate mapping, clipboard round-trip, model-JSON conversion,
+  and a mock agent end-to-end run. Exits non-zero on failure (CI-friendly).
+- **Per-response command cap** (`MAX_COMMANDS_PER_RESPONSE = 40`) — small
+  vision models sometimes degenerate into emitting the same click hundreds of
+  times in one reply (observed with qwen3-vl-2b on "draw a circle in
+  Paint"). The cap keeps the agent responsive and feeds the truncation back
+  to the model so it can adapt.
+- **Settings table in README** — every config.json key documented.
+
+### Fixed
+- **Clipboard save/restore returned garbage** — `c_wchar_p.from_address(...)`
+  wrote a *pointer* into the clipboard block instead of the string; now uses
+  `memmove` (write) and `wstring_at` (read). Unicode round-trips verified.
+- **`scroll up` scrolled down** — the parser ignored direction words; both
+  `scroll up` and `scroll down` produced dy=-3. Direction words are now
+  honoured (DY positive = up, matching the wheel convention).
+- **`json_action_to_line` dropped `press` actions** — models that emit
+  `{"action": "press", ...}` got `None`; now accepted alongside `key`.
+- **Opened apps stayed behind the user's window** — a background process
+  cannot raise its window with `SetForegroundWindow` alone (Windows foreground
+  lock silently ignores it), so `open "paint"` launched Paint *behind* whatever
+  the user was looking at and every subsequent click landed on the wrong
+  window. `open` now snapshots the window list, waits for the new window, and
+  forces it to the foreground via the `AttachThreadInput` trick
+  (`wininput.force_foreground` / `activate_app_window`). Verified: Paint now
+  comes to the front and clicks/drag land on it.
+
+## [Unreleased] — performance & polish pass
+
+### Added
+- **DPI awareness** — the launcher is now per-monitor DPI aware, so the UI
+  renders crisply on high-resolution displays instead of being bitmap-scaled
+  by Windows.
+- **Window position memory** — the launcher remembers its size/position
+  between runs (`window_geometry` in `config.json`).
+- **Blob position memory + drag** — the floating blob can be dragged anywhere
+  and remembers where you put it (`blob_pos` in `config.json`). A plain click
+  still restores the main window.
+- **Blob right-click menu** — Restore window / Stop task / Toggle voice /
+  Reset position / Quit.
+- **Global hotkeys** — `Ctrl+Alt+S` toggles listening, `Ctrl+Alt+X` stops the
+  current task, even while the window is hidden or minimized.
+- **Hover states** on the big START/STOP button.
+- **Pulsing START button** — gently pulses while a task/listening is active so
+  you can see at a glance that Skydive is live.
+- **Color-coded status bar** — red = failure, green = done, cyan = listening,
+  amber = info.
+- **Whisper model picker** in Settings (`tiny` / `base` / `small` / `medium`)
+  so you can trade speed for accuracy.
+- **Screen-change detection** — the agent now tells the model each step whether
+  the screen changed since the last action (cheap 16×16 perceptual hash), which
+  helps it notice when an action had no effect and adapt.
+- **Crash log** — unhandled agent crashes are appended to
+  `%APPDATA%/skydive-mini/crash.log` for post-mortem diagnosis.
+- **Benchmark harness** — `benchmarks/bench_startup.py` measures exe cold-start
+  time.
+
+### Changed
+- Unified the launcher color palette behind theme constants (`BG`, `SURFACE`,
+  `FG`, `MUTED`, `DIM`, `ACCENT`, `GREEN`, `RED`, `BLUE`, `FONT`).
+- Smaller exe: dropped unused packages (matplotlib/scipy/pandas/etc.) and
+  enabled bytecode optimization — ~222 MB → ~208 MB.
+
+### Baseline benchmarks
+- Cold start (onefile exe, first window visible): **~3.0–3.2 s** average.
+- Exe size: **~208 MB** (was ~222 MB).

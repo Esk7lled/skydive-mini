@@ -1,0 +1,10 @@
+mss
+pyautogui
+requests
+keyboard
+pillow
+SpeechRecognition
+pyttsx3
+sounddevice
+numpy
+faster-whisper
