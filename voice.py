@@ -316,7 +316,8 @@ def _record(max_seconds: float, silence_after: float, rms_threshold: int,
     return np.concatenate(chunks)
 
 
-def _transcribe_whisper(audio, samplerate: int, language: str | None) -> str:
+def _transcribe_whisper(audio, samplerate: int, language: str | None,
+                        *, preview=False) -> str:
     import numpy as np
     model = _get_whisper_model(
         _config().get("whisper_model", DEFAULT_WHISPER_MODEL))
@@ -324,7 +325,7 @@ def _transcribe_whisper(audio, samplerate: int, language: str | None) -> str:
         segments, _info = model.transcribe(
             np.asarray(audio, dtype=np.float32) / 32768.0,
             language=language,  # None = auto-detect
-            vad_filter=True)
+            vad_filter=True, beam_size=1 if preview else 5)
         return " ".join(seg.text.strip() for seg in segments).strip()
     except Exception as e:  # noqa: BLE001
         raise VoiceError(f"whisper transcription failed: {e}") from e
@@ -343,14 +344,60 @@ def _transcribe_google(audio, samplerate: int, language: str) -> str:
         raise VoiceError(f"speech service error (internet needed): {e}") from e
 
 
+class _SpeechGate:
+    """20 ms energy VAD with pre-roll, noise tracking and silence hangover."""
+
+    def __init__(self):
+        from collections import deque
+        self.pre = deque(maxlen=12)
+        self.noise = 80.0
+        self.reset()
+
+    def reset(self):
+        self.pre.clear()
+        self.active = []
+        self.level = 0.0
+        self.loud = self.quiet = 0
+        self.next_preview = 35
+
+    def push(self, frame, allow_preview):
+        import numpy as np
+        rms = float(np.sqrt(np.mean(frame.astype(np.float32) ** 2)))
+        self.level = min(1, max(0, (rms - self.noise) / 2400))
+        voiced = rms >= max(360, self.noise * 2.5)
+        if not self.active:
+            self.pre.append(frame)
+            self.loud = self.loud + 1 if voiced else 0
+            if not voiced:
+                self.noise = min(400, self.noise * .96 + rms * .04)
+            if self.loud >= 3:
+                self.active = list(self.pre)
+            return None
+        self.active.append(frame)
+        self.quiet = 0 if voiced else self.quiet + 1
+        if self.quiet >= 21 or len(self.active) >= 600:
+            audio = np.concatenate(self.active)
+            self.reset()
+            return audio, True
+        if allow_preview and voiced and len(self.active) >= self.next_preview:
+            self.next_preview = len(self.active) + 32
+            return np.concatenate(self.active), False
+        return None
+
+
 class ContinuousListener:
     """Keeps transcribing the mic in a loop and calls `callback(text)` for
     every distinct utterance. Skips anything heard while TTS is speaking
     (so the agent doesn't transcribe its own voice) and ignores immediate
     repeats. Best-effort: mic errors just back off and retry."""
 
-    def __init__(self, callback):
+    def __init__(self, callback, partial=None, on_error=None):
+        self._partial = partial
         self._callback = callback
+        self._on_error = on_error
+        self.level = 0.0
+        self._error_time = float("-inf")
+        self._last_time = float("-inf")
         self._thread: threading.Thread | None = None
         self._stop_evt = threading.Event()
         self._last = ""
@@ -362,53 +409,100 @@ class ContinuousListener:
     def start(self) -> None:
         if self.running:
             return
-        self._stop_evt.clear()
-        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._stop_evt = threading.Event()
+        self._last = ""
+        self._thread = threading.Thread(target=self._loop, args=(self._stop_evt,), daemon=True)
         self._thread.start()
 
-    def stop(self, join_timeout: float = 15.0) -> None:
+    def stop(self, join_timeout: float = 0.2) -> None:
         self._stop_evt.set()
         t = self._thread
         self._thread = None
-        # JOIN the old thread: without this, start() could spawn a second
-        # InputStream on the same mic while the old one was still inside a
-        # <=12 s listen_once.
-        if t is not None and t.is_alive():
+        # Wait for the microphone stream to close before restarting.
+        if t is not None and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=join_timeout)
+        self.level = 0
 
-    def _loop(self) -> None:
-        while not self._stop_evt.is_set():
-            # Gate the mic WHILE TTS is talking: this avoids paying the full
-            # Whisper transcription cost just to throw the echo away, and
-            # avoids recording our own voice through the speakers.
-            wait_deadline = time.time() + 60.0
-            while is_speaking() and not self._stop_evt.is_set():
-                if time.time() > wait_deadline:
-                    break  # never hang forever on a stuck TTS flag
-                time.sleep(0.1)
-            if self._stop_evt.is_set():
-                break
+    def _report_error(self, message):
+        if self._on_error and time.monotonic() - self._error_time >= 10:
+            self._error_time = time.monotonic()
+            self._on_error(message)
+
+    def _loop(self, stop):
+        while not stop.is_set():
             try:
-                text = listen_once()
-            except VoiceError:
-                time.sleep(0.3)  # no speech / mic hiccup — keep listening
-                continue
-            if self._stop_evt.is_set():
-                break
-            text = (text or "").strip()
-            if len(text) < 2:
-                continue
-            if is_speaking():
-                continue  # that was probably us talking
-            if is_echo_of_last_spoken(text):
-                continue  # our own voice leaking through the speakers
-            if text.lower() == self._last:
-                continue
+                self._capture(stop)
+            except Exception as exc:
+                self._report_error(f"Microphone unavailable: {exc}")
+                stop.wait(1)
+            finally:
+                if self._partial and stop is self._stop_evt:
+                    self._partial("")
+
+    def _capture(self, stop):
+        import queue
+        import sounddevice as sd
+        frames = queue.Queue(maxsize=300)
+        gate = _SpeechGate()
+        overflow = threading.Event()
+
+        def record(indata, count, timing, status):
+            # Capture continues during decoding. Never block the audio callback.
+            try:
+                frames.put_nowait(None if is_speaking() else indata[:, 0].copy())
+            except queue.Full:
+                overflow.set()
+
+        with sd.InputStream(samplerate=16000, channels=1, dtype="int16",
+                            blocksize=320, callback=record) as stream:
+            while not stop.is_set() and not overflow.is_set():
+                try:
+                    frame = frames.get(timeout=.05)
+                except queue.Empty:
+                    if not getattr(stream, "active", True):
+                        raise VoiceError("the audio stream stopped")
+                    continue
+                if frame is None or is_speaking():
+                    self.level = 0
+                    if gate.active and self._partial:
+                        self._partial("")
+                    gate.reset()
+                    continue
+                # Skip stale previews when the decoder is catching up.
+                segment = gate.push(frame, self._partial is not None and frames.qsize() < 5)
+                self.level = gate.level
+                if segment is None:
+                    continue
+                audio, final = segment
+                try:
+                    self._decode(audio, final, stop)
+                except VoiceError as exc:
+                    if final:
+                        self._report_error(str(exc))
+                finally:
+                    if final and self._partial and stop is self._stop_evt:
+                        self._partial("")
+
+    def _decode(self, audio, final, stop):
+        cfg = _config()
+        engine = (cfg.get("stt") or "whisper").lower()
+        language = cfg.get("language")
+        if engine == "google" and final:
+            text = _transcribe_google(audio, 16000, language or "en-US")
+        elif engine == "whisper":
+            text = _transcribe_whisper(audio, 16000, language, preview=not final)
+        else:
+            return
+        text = text.strip()
+        if stop.is_set() or len(text) < 2 or is_speaking() or is_echo_of_last_spoken(text):
+            return
+        if not final:
+            if self._partial:
+                self._partial(text)
+        elif text.lower() != self._last or time.monotonic() - self._last_time > 1.5:
+            self._last_time = time.monotonic()
             self._last = text.lower()
-            try:
-                self._callback(text)
-            except Exception:  # noqa: BLE001 - callback is best-effort
-                pass
+            self._callback(text)
 
 
 def selftest(model_name: str | None = None) -> str:
@@ -424,7 +518,7 @@ def selftest(model_name: str | None = None) -> str:
 
 
 def listen_once(language: str | None = None, max_seconds: float = 12.0,
-                silence_after: float = 1.2, rms_threshold: int = 400,
+                silence_after: float = 0.42, rms_threshold: int = 400,
                 samplerate: int = 16000, engine: str | None = None) -> str:
     """Record from the default mic until `silence_after` seconds of quiet
     follow speech (or max_seconds elapses); return the transcript.

@@ -130,12 +130,14 @@ def _dispatch(verb: str, cmd: Command, ctx: Context) -> str:
         x1, y1 = _xy({"x": args["x1"], "y": args["y1"]})
         x2, y2 = _xy({"x": args["x2"], "y": args["y2"]})
         _move(x1, y1)
-        time.sleep(0.1)
+        time.sleep(0.04)
         _button("left", True)
-        time.sleep(0.1)
-        _move(x2, y2)
-        time.sleep(0.1)
-        _button("left", False)
+        try:
+            time.sleep(0.04)
+            _move(x2, y2)
+            time.sleep(0.05)
+        finally:
+            _button("left", False)
         return f"dragged ({x1}, {y1}) -> ({x2}, {y2})"
 
     if verb == "scroll":
@@ -234,18 +236,19 @@ def _xy(args: dict) -> "tuple[int, int]":
 
 def _move(x: int, y: int) -> None:
     import cursor
-    cursor.CURSOR.moved(x, y)
     if ctx_native():
-        wininput.mouse_move(x, y)
+        if not wininput.mouse_move(x, y):
+            raise ActionError("Windows rejected pointer movement")
     else:
         pyautogui.moveTo(x, y, duration=0.2)
+    cursor.CURSOR.moved(x, y)
 
 
 def _click(button: str, count: int) -> None:
     import cursor
-    cursor.CURSOR.clicked(button)
     if ctx_native():
-        wininput.mouse_click(button, count)
+        if not wininput.mouse_click(button, count):
+            raise ActionError("Windows rejected the click")
     else:
         for _ in range(max(1, count)):
             if button == "left":
@@ -254,6 +257,7 @@ def _click(button: str, count: int) -> None:
                 pyautogui.rightClick()
             else:
                 pyautogui.middleClick()
+    cursor.CURSOR.clicked(button)
 
 
 def _button(button: str, down: bool) -> None:
@@ -261,7 +265,8 @@ def _button(button: str, down: bool) -> None:
     if down:
         cursor.CURSOR.clicked(button)
     if ctx_native():
-        wininput.mouse_button(button, down)
+        if not wininput.mouse_button(button, down):
+            raise ActionError("Windows rejected a mouse button event")
     else:
         if button == "left":
             pyautogui.mouseDown(button="left") if down else pyautogui.mouseUp()
@@ -271,7 +276,8 @@ def _button(button: str, down: bool) -> None:
 
 def _scroll(amount: int) -> None:
     if ctx_native():
-        wininput.mouse_scroll(amount)
+        if not wininput.mouse_scroll(amount):
+            raise ActionError("Windows rejected scrolling")
     else:
         pyautogui.scroll(amount)
 

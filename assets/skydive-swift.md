@@ -1,0 +1,7 @@
+# Skydive-mini app icon
+
+The original [1254 × 1254 PNG](skydive-swift.png) was generated with the built-in image generation tool. The launcher and PyInstaller both use [skydive-swift.ico](../skydive-swift.ico), which contains 18 transparent sizes from 16 to 256 pixels.
+
+## Generation prompt
+
+Create one finished square Windows app icon for Skydive-mini, a voice-driven desktop assistant. Center a bold, original symbol of a diving swift, formed by a folded cyan mouse pointer plunging diagonally toward the LOWER LEFT, its wing sweeping upward and to the right. Three thick tapered flight feathers, separated by clean dark negative-space cuts of unequal lengths, suggest the rhythm of voice. Aim for a beautiful precise silhouette with one sharp pointed nose, energetic sweep and a single clever fold, like a beautifully crafted paper glider. Abstract and geometric. Use a crisp pale ice cyan leading face, luminous sky cyan (#7dd3fc) wing, and a deep electric azure underside with smooth restrained gradients. High contrast against a super dark midnight navy (#0b0b10) rounded square tile with subtly lighter blue at the top and a fine blue-gray rim. The mark takes up about 76% of the tile width. The tile fills the square canvas almost edge-to-edge, front view, geometric rounded corners, fully transparent pixels outside the corners. Premium, simple, polished vector-like app icon, readable at 16 px. No shadow outside the tile, no words, no letters, no extra graphics, no tiny details, no eyes, no microphone, no stars, no mockup. Output a single 1:1 icon.

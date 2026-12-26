@@ -32,6 +32,15 @@ GREEN_TEXT = "#86efac"
 AMBER_TEXT = "#fcd34d"
 
 FONT = "Consolas"
+UI_FONT = "Segoe UI"
+BORDER = "#343441"
+HOVER = "#262633"
+ON_COLOR = "#ffffff"
+STATUS_COLORS = {
+    "info": MUTED, "error": RED_TEXT,
+    "success": GREEN_TEXT, "done": GREEN_TEXT,
+    "listening": ACCENT, "voice": ACCENT,
+}
 
 
 def _rgb(hex_color: str) -> tuple:

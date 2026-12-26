@@ -101,10 +101,14 @@ def test_resolver() -> None:
     assert actions._resolve_app_name("C:\\Windows") == "C:\\Windows"
 
     # learned aliases round-trip (in-memory only; no file writes here)
-    actions.add_learned_alias("selftest-site", "https://example.com")
-    assert actions._resolve_app_name("selftest-site") == "https://example.com"
-    actions.remove_learned_alias("selftest-site")
-    assert "selftest-site" not in actions.learned_aliases()
+    from unittest.mock import patch
+    with patch.object(actions, "_LEARNED", {}), \
+            patch.object(actions, "_APP_ALIASES", actions._APP_ALIASES.copy()), \
+            patch.object(actions, "_save_learned"):
+        actions.add_learned_alias("selftest-site", "https://example.com")
+        assert actions._resolve_app_name("selftest-site") == "https://example.com"
+        actions.remove_learned_alias("selftest-site")
+        assert "selftest-site" not in actions.learned_aliases()
 
 
 # ---------------- 3. coordinate mapping ----------------
@@ -137,11 +141,16 @@ def test_coordinates() -> None:
 def test_clipboard() -> None:
     import wininput
 
-    for text in ("skydive-selftest", "\u00e6\u00f8\u00e5 \u2713", "",
-                 "multi\nline"):
-        assert wininput.set_clipboard_text(text), "set_clipboard_text failed"
-        got = wininput.get_clipboard_text()
-        assert got == text, f"round-trip {text!r} -> {got!r}"
+    saved = wininput.get_clipboard_text()
+    try:
+        for text in ("skydive-selftest", "\u00e6\u00f8\u00e5 \u2713", "",
+                     "multi\nline"):
+            assert wininput.set_clipboard_text(text), "set_clipboard_text failed"
+            got = wininput.get_clipboard_text()
+            assert got == text, f"round-trip {text!r} -> {got!r}"
+    finally:
+        if saved is not None:
+            wininput.set_clipboard_text(saved)
 
 
 # ---------------- 5. model JSON -> command line ----------------
@@ -174,6 +183,7 @@ def test_mock_e2e() -> None:
 
     args = agent.make_args("selftest mock task", dry_run=True, mock=True,
                            headless=True)
+    args.fps = 0  # keep the test loop event-driven (no pacing)
     ov = overlay.Overlay()
     try:
         agent.run_agent(args, ov)  # must return without raising
@@ -184,14 +194,318 @@ def test_mock_e2e() -> None:
             pass
 
 
+def test_streaming():
+    import agent
+    import commands
+    from unittest import TestCase
+    check = TestCase()
+    stream = agent._commands([("cli", .5), ("ck 10 20\npress", .5), (" enter", .5)])
+    check.assertEqual([(cmd.verb, scale) for cmd, scale in stream],
+                      [("click", .5), ("press", .5)])
+    for text, expected in [
+        ("note ok\nclick bad\ndone no", 1),
+        ("click 1 2\n" * 12, 3),
+        ("\n".join(f"note {i}" for i in range(100)), commands.MAX_COMMANDS_PER_RESPONSE)
+    ]:
+        seen = []
+        with check.assertRaises(agent.InvalidReply):
+            seen.extend(agent._commands([(text, 1)]))
+        check.assertEqual(len(seen), expected)
+
+    def broken():
+        yield "note ok\npress ent", 1
+        raise OSError("disconnected")
+
+    partial = agent._commands(broken())
+    check.assertEqual(next(partial)[0].verb, "note")
+    with check.assertRaises(OSError):
+        next(partial)
+    legacy = agent._commands([('{"action":"done","message":"ok"}', 1)])
+    check.assertEqual(next(legacy)[0].verb, "done")
+
+
+def test_stability():
+    import agent
+    from PIL import Image
+    from unittest.mock import patch, Mock
+    from unittest import TestCase
+    stop = Mock()
+    stop.is_set.return_value = stop.wait.return_value = False
+    frames = [(Image.new("RGB", (256, 144), color), (0, 0))
+              for color in ("white", "black", "black", "black")]
+    with patch.object(agent, "capture_screen", side_effect=frames) as grab:
+        agent._wait_for_stability(stop, .4)
+        TestCase().assertEqual(grab.call_count, 4)
+        stop.wait.return_value = True
+        agent._wait_for_stability(stop, .4)
+        TestCase().assertEqual(grab.call_count, 4)
+
+
+def test_voice_pipeline():
+    import threading
+    import numpy as np
+    import voice
+    from unittest import TestCase
+    from unittest.mock import patch
+    check = TestCase()
+    gate = voice._SpeechGate()
+    quiet = np.zeros(320, dtype=np.int16)
+    speech = np.full(320, 1200, dtype=np.int16)
+    for frame in [quiet] * 100 + [speech] + [quiet] * 30:
+        check.assertIsNone(gate.push(frame, True))
+    segments = [result for frame in [speech] * 60 + [quiet] * 25
+                if (result := gate.push(frame, True)) is not None]
+    check.assertEqual([final for _, final in segments], [False, False, True])
+    finals, previews = [], []
+    listener = voice.ContinuousListener(finals.append, previews.append)
+    stop = threading.Event()
+    with patch.object(voice, "_config", return_value={}), \
+            patch.object(voice, "_transcribe_whisper", return_value="open notes"), \
+            patch.object(voice, "is_speaking", return_value=False) as speaking, \
+            patch.object(voice, "is_echo_of_last_spoken", return_value=False) as echo:
+        listener._decode(speech, False, stop)
+        check.assertEqual(finals, [])
+        check.assertEqual(previews, ["open notes"])
+        speaking.return_value = True
+        listener._decode(speech, True, stop)
+        speaking.return_value = False
+        echo.return_value = True
+        listener._decode(speech, True, stop)
+        check.assertEqual(finals, [])
+        echo.return_value = False
+        listener._decode(speech, True, stop)
+        listener._decode(speech, True, stop)
+        check.assertEqual(finals, ["open notes"])
+
+
+def test_screen_mapping():
+    import agent
+    import commands
+    from unittest import TestCase
+
+    assert agent._normalized_coordinates("qwen/qwen3-vl-2b")
+    assert not agent._normalized_coordinates("other-vision-model")
+    for line, expected in [
+        ("click(500,500)", {"x": -640, "y": 360}),
+        ("drag 0 0 1000 1000", {"x1": -1280, "y1": 0, "x2": -1, "y2": 719}),
+        ("scroll 500 500 0 -3", {"x": -640, "dy": -3}),
+        ("rightclick 500 500", {"x": -640, "button": "right"}),
+    ]:
+        cmd = commands.parse_line(line)
+        agent.scale_command(cmd, 2, (-1280, 0), size=(1280, 720), normalized=True)
+        assert expected.items() <= cmd.args.items(), cmd
+    cmd = commands.parse_line("click 101 202")
+    agent.scale_command(cmd, 2, (-1280, 0), size=(1280, 720))
+    assert (cmd.args["x"], cmd.args["y"]) == (-1078, 404)
+    for normalized in (True, False):
+        with TestCase().assertRaises(agent.InvalidReply):
+            agent.scale_command(commands.parse_line("click 1001 999"), 1,
+                                size=(1280, 720), normalized=normalized)
+
+
+def test_coordinate_mode_override():
+    """The coordinate_mode config override forces the coordinate system
+    regardless of the model name, and resets cleanly back to auto."""
+    import agent
+
+    original = agent._coord_mode_override
+    try:
+        # Force normalized: even a pixel-named model is treated as 0-1000.
+        agent._coord_mode_override = "normalized"
+        assert agent._normalized_coordinates("some-pixel-model") is True
+        assert agent._normalized_coordinates("qwen/qwen3-vl-2b") is True
+
+        # Force pixels: even a qwen3vl-named model is treated as pixels.
+        agent._coord_mode_override = "pixels"
+        assert agent._normalized_coordinates("qwen/qwen3-vl-2b") is False
+        assert agent._normalized_coordinates("some-pixel-model") is False
+
+        # Auto (None): the name heuristic is back in control.
+        agent._coord_mode_override = None
+        assert agent._normalized_coordinates("qwen/qwen3-vl-2b") is True
+        assert agent._normalized_coordinates("other-model") is False
+    finally:
+        agent._coord_mode_override = original
+
+
+def test_action_recovery():
+    """Real loop, generated frames and simulated inputs. Never drive the desktop."""
+    from unittest.mock import patch, Mock
+    import threading
+    import agent
+    import actions
+    from PIL import Image
+
+    args = agent.make_args("test a task", headless=True, mode="background")
+    args.inference = "http"  # test patches VisionClient, not the direct backend
+    args.model, args.planner_model, args.action_delay = "qwen3-vl-2b", "", 0
+    args.fps = 0  # keep the test loop event-driven (no pacing)
+    ctx = actions.Context(native=False)
+    overlay = Mock(stop_event=threading.Event())
+    frame = Image.new("RGB", (1280, 720))
+    trials = [
+        (["click 500 500\ntype wrong\ndone", "done verified"],
+         ["click", "done"], ["clicked", "DONE: verified"], "done"),
+        (["press enter\ntype wrong\ndone", "fail blocked"],
+         ["press", "fail"], ["ERROR performing press: refused", "FAIL: blocked"], "error"),
+        (["click 500 500"] * 3, ["click"], ["clicked"], "error"),
+        (["type secret\npress enter\ndone"], ["type"],
+         ["ERROR: user refused the confirmation"], "error"),
+        (["press enter", "fail blocked"], ["press", "fail"],
+         ["ERROR: unknown key", "FAIL: blocked"], "error"),
+    ]
+    for replies, verbs, results, severity in trials:
+        overlay.reset_mock()
+        args.max_steps = len(replies)
+        def stream(*unused):
+            yield replies.pop(0), 1.0
+        with patch.object(agent, "capture_screen", return_value=(frame, (0, 0))), \
+                patch.object(agent, "_foreground_id", return_value=1), \
+                patch.object(agent.VisionClient, "stream_vision", stream), \
+                patch.object(actions, "execute_command", side_effect=results) as execute:
+            agent._run_task(args, overlay, ctx)
+            assert [call.args[0].verb for call in execute.call_args_list] == verbs
+            assert overlay.post_status.call_args.kwargs.get("severity") == severity
+            assert not replies
+
+
+def test_controls():
+    import agent
+    import actions
+    import commands
+    import instant
+    from unittest import TestCase
+    from unittest.mock import patch
+    assert instant.match("press control shift T") == ["press ctrl+shift+t"]
+    assert instant.match("press page down") == ["press pagedown"]
+    with patch.object(agent, "load_config", return_value={"mode": "drive"}):
+        assert agent.make_args("demo", mode="guide").mode == "guide"
+    with patch.object(actions, "ctx_native", return_value=True), \
+            patch.object(actions.wininput, "mouse_move", return_value=False), \
+            patch.object(actions.wininput, "mouse_click") as click:
+        with TestCase().assertRaises(actions.ActionError):
+            actions.execute_command(commands.parse_line("click 1 2"), actions.Context())
+        click.assert_not_called()
+
+
+def test_cancellation():
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import Mock
+    from PIL import Image
+    import agent
+    import gui
+
+    app = gui.Launcher(None)
+    app._agent_running = True
+    app._on_voice("Stop.")
+    assert app.stop_event.is_set() and app._voice_queue.empty()
+    app.stop_event.clear()
+    app._on_voice("Use the second tab")
+    assert app._voice_queue.get_nowait() == "Use the second tab"
+    # Stop while the HTTP worker has not provided a first token.
+    started, finish = threading.Event(), threading.Event()
+    def delayed(*args):
+        started.set()
+        finish.wait(2)
+        yield "click 100 200\n", 1.0
+    model = Mock(stream_vision=delayed)
+    stop = threading.Event()
+    stream = agent._response(model, "task", Image.new("RGB", (320, 240)), 1, stop)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(list, stream)
+        try:
+            assert started.wait(1)
+            stop.set()
+            assert result.result(timeout=.5) == []
+        finally:
+            finish.set()
+
+
+def test_capture_and_cursor():
+    import agent
+    import cursor
+    from PIL import Image
+    from unittest.mock import Mock
+    # Only dimensions are checked. No screenshots are stored or sent.
+    for width in (160, 1280, 160):
+        frame, origin = agent.capture_screen(width)
+        assert frame.width <= width and frame.height > 0 and len(origin) == 2
+        assert agent._frame_hash(frame)
+        del frame
+    frame = Image.new("RGB", (128, 72), "white")
+    frame.info["screen_size"] = (1280, 720)
+    panel = Mock()
+    panel.overlay_bounds.return_value = (-1180, 100, 320, 120)
+    agent._mask_overlay(frame, (-1280, 0), panel)
+    assert frame.getpixel((15, 15)) != (255, 255, 255)
+    assert frame.getpixel((50, 50)) == (255, 255, 255)
+    pointer = cursor._pointer(88)
+    assert cursor._feedback(pointer, 1, "left") is pointer
+    assert cursor._feedback(pointer, .5, "left").size == pointer.size
+
+
+def test_planning():
+    import agent
+    import threading
+    from PIL import Image
+    from unittest.mock import Mock
+    img = Image.new("RGB", (1280, 720))
+    move = Mock(model="qwen3-vl-2b", max_image_width=1280)
+    plan = Mock()
+    plan.stream_vision.side_effect = lambda *a: (v for v in [("target Search field\n", 1)])
+    move.stream_vision.side_effect = lambda *a: (v for v in [("click 250 800\n", 1)])
+    with agent.closing(agent._response(move, "find", img, 1, threading.Event(), plan)) as stream:
+        assert next(stream)[0].verb == "click"
+    assert move.stream_vision.call_args.args[2] is plan.stream_vision.call_args.args[2]
+    assert "Search field" in move.stream_vision.call_args.args[1]
+
+
+def test_direct_backend():
+    """Direct (in-process) model backend wiring.
+
+    Checks the client interface and model resolution without loading any
+    weights, so it passes on machines with no GGUF models downloaded.
+    """
+    import localmodel
+    import agent
+    from types import SimpleNamespace
+    client = localmodel.LocalModelClient("")
+    for attr in ("list_models", "chat_vision", "stream_vision"):
+        assert callable(getattr(client, attr)), attr
+    assert client.base_url == "direct"
+    args = SimpleNamespace(inference="direct", model="qwen3-vl-2b",
+                           gguf=None, n_gpu_layers=-1, n_ctx=8192,
+                           max_image_width=1280, main_gpu=None)
+    made = agent.make_client(args)
+    assert isinstance(made, localmodel.LocalModelClient)
+    # Resolution works when at least one GGUF model exists on disk.
+    names = client.list_models()
+    if names:
+        found = localmodel.find_gguf(names[0])
+        assert found is not None and found.is_file()
+        assert found.suffix.lower() == ".gguf"
+
+
 def run_all() -> int:
     print("Skydive-mini self-test (headless — no mic, no model)\n")
     for name, fn in [
         ("command parser", test_parser),
+        ("streamed commands", test_streaming),
+        ("adaptive waits", test_stability),
+        ("normalized screen coordinates", test_screen_mapping),
+        ("coordinate_mode override", test_coordinate_mode_override),
+        ("action recovery", test_action_recovery),
+        ("keyboard and input failures", test_controls),
+        ("optional planning model", test_planning),
+        ("stop during inference", test_cancellation),
+        ("screen capture and cursor", test_capture_and_cursor),
+        ("voice activity and echo guard", test_voice_pipeline),
         ("app/website resolver", test_resolver),
         ("coordinate mapping", test_coordinates),
         ("clipboard round-trip", test_clipboard),
         ("model JSON -> command line", test_json_actions),
+        ("direct model backend", test_direct_backend),
         ("mock agent end-to-end (dry run)", test_mock_e2e),
     ]:
         _check(name, fn)

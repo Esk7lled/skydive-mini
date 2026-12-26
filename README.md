@@ -67,12 +67,28 @@ Point it at any OpenAI-compatible server with a **vision-capable** model:
 
 ### Choosing the model
 
-`config.json` pins the model (`"model": "qwen/qwen3-vl-2b"` — a light
-1.93 GB vision model built for GUI agent work). Empty string = auto-pick
-(prefers vision-capable names, skips audio/image-gen models). If LM Studio
-evicts the model from memory, the *first* request is slow while it
-JIT-loads. Want better grounding? `lms get qwen/qwen3-vl-8b` (~6 GB) and
-update `config.json`.
+`config.json` pins the model (`"model": "qwen3-vl-8b"` — a ~6 GB vision
+model built for GUI agent work). Empty string = auto-pick (prefers
+vision-capable names, skips audio/image-gen models). If LM Studio evicts
+the model from memory, the *first* request is slow while it JIT-loads.
+Want lighter? `"model": "qwen3-vl-2b"` (~1.9 GB).
+
+### Running the model directly (no LM Studio)
+
+Set `"inference": "direct"` in `config.json` (or flip **Run model: directly
+(in-process)** in Settings) and Skydive loads the GGUF file itself via
+`llama-cpp-python` — no server, no LM Studio, works fully offline. Model
+names are resolved against `~/.lmstudio/models` (so any GGUF you have
+downloaded works), or point `"gguf"` at an explicit `.gguf` path.
+
+- Direct mode currently runs **CPU-only** (the bundled llama.cpp build has
+  no CUDA). Qwen3-VL models are usable; very large models will be slow and
+  may page if they exceed free RAM.
+- Only architectures the bundled llama.cpp supports can load directly.
+  Qwen3-VL / Qwen3 / Qwen3.8 work; newer architectures (e.g. Qwen4) need
+  a newer llama.cpp — use `"inference": "http"` with LM Studio for those.
+- Extra keys: `"n_gpu_layers"` (default -1), `"n_ctx"` (default 8192),
+  `"main_gpu"`. CLI: `--inference direct|http`, `--gguf PATH`.
 
 ## Usage
 
@@ -212,10 +228,12 @@ doubles as a CI check.
 |---|---|---|
 | `base_url` | `http://localhost:1234/v1` | Any OpenAI-compatible endpoint |
 | `model` | `qwen/qwen3-vl-2b` | Model id; `""` = auto-pick |
+| `coordinate_mode` | `auto` | Force the coordinate system: `auto` (name heuristic), `normalized` (model emits 0–1000), or `pixels` (model emits real pixels). Set this if clicks land in the wrong place with a model whose coordinate space differs from its name |
 | `api_key` | `""` | Required for cloud providers |
 | `max_image_width` | `1280` | Screenshots are downscaled to this width |
 | `max_steps` | `60` | Agent loop cap per task |
 | `action_delay` | `0.35` | Base pause between actions (adaptive: skipped when the screen changed or the model was slow) |
+| `fps` | `1` | Target frame rate for the agent loop (frames per second). `0` = unlimited (event-driven). The model call is blocking, so this is a floor: it stops the loop running faster than the target but cannot make a slow model faster |
 | `history_size` | `12` | Command lines kept in the model's context |
 | `mode` | `background` | `background` / `drive` / `guide` |
 | `confirmations` | `true` | Safety gate on/off (credentials always ask) |

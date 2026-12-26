@@ -5,6 +5,14 @@ All notable changes to Skydive-mini are documented here.
 ## [Unreleased] — voice feel, testing & robustness pass
 
 ### Added
+- **Direct in-process model execution** — `"inference": "direct"` (or the
+  **Run model** radiobuttons in Settings) loads GGUF models inside the app
+  via `llama-cpp-python`; no LM Studio / HTTP server needed, fully offline.
+  Model names resolve against `~/.lmstudio/models`; new config keys
+  `inference`, `gguf`, `n_gpu_layers`, `n_ctx`, `main_gpu`; CLI flags
+  `--inference`, `--gguf`. Only architectures the bundled llama.cpp
+  supports load directly (Qwen3-VL/Qwen3/Qwen3.8 yes; Qwen4 no — use HTTP
+  mode for those). Direct mode is CPU-only in the bundled build.
 - **Barge-in** — talk over the agent's voice and the TTS stops and listens
   to you instead (energy watchdog + generation counter; `barge_in` setting,
   toggleable in Settings). Sentence-granular interruption, no new deps.

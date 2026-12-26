@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import re
 import time
+from commands import quote
 
 REPEAT_WINDOW_S = 15.0
 NOTCH_PX = 120          # one scroll notch: 3 lines of 40 px
@@ -150,7 +151,14 @@ def match(text: str, *, last_scroll: "tuple[float, int] | None" = None,
     # --- press <chord> ---
     m = _PRESS.match(low)
     if m:
-        return [f"press {m.group(1).replace(' ', '')}"]
+        chord = re.sub(r"\bcontrol\b", "ctrl", m.group(1))
+        chord = re.sub(r"\bwindows(?: key)?\b", "win", chord)
+        chord = re.sub(r"\b(page|back) (up|down|space)\b", r"\1\2", chord)
+        chord = re.sub(r"\s*\+\s*|\s+plus\s+", "+", chord)
+        chord = re.sub(r"\b(ctrl|shift|alt|win)\s+", r"\1+", chord)
+        if " " not in chord:
+            return [f"press {chord}"]
+        return None
 
     # --- click at the pointer ---
     m = _CLICK.match(low)
@@ -168,7 +176,7 @@ def match(text: str, *, last_scroll: "tuple[float, int] | None" = None,
     if m and not _TASKY.search(m.group(1)):
         body = m.group(1).strip()
         if len(body) <= 200:
-            return [f'type "{body.replace(chr(34), "")}"']
+            return [f"type {quote(body)}"]
 
     # --- open <app> ---
     m = _OPEN.match(low)

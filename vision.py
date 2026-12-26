@@ -40,13 +40,11 @@ class VisionClient:
         else:
             scale = 1.0
         buf = io.BytesIO()
-        img.save(buf, format="PNG")
+        img.save(buf, format="PNG", compress_level=1)
         data = base64.b64encode(buf.getvalue()).decode()
         return f"data:image/png;base64,{data}", scale
 
-    def chat_vision(self, system: str, user_text: str,
-                     img: Image.Image) -> tuple[str, float]:
-        """Send system + user text + screenshot; return (reply_text, scale)."""
+    def _payload(self, system, user_text, img):
         data_url, scale = self.encode_image(img)
         messages = [
             {"role": "system", "content": system},
@@ -58,12 +56,57 @@ class VisionClient:
         ]
         payload = {"model": self.model, "messages": messages,
                    "temperature": 0.2, "max_tokens": 1024}
+        return payload, scale
+
+    def chat_vision(self, system: str, user_text: str, img: Image.Image) -> tuple[str, float]:
+        payload, scale = self._payload(system, user_text, img)
         r = requests.post(f"{self.base_url}/chat/completions",
                           headers=self._headers(), json=payload,
                           timeout=self.timeout)
         r.raise_for_status()
         reply = r.json()["choices"][0]["message"]["content"] or ""
         return reply.strip(), scale
+
+    def stream_vision(self, system, user_text, img):
+        """Yield (text delta, scale). Never retry after receiving any output."""
+        payload, scale = self._payload(system, user_text, img)
+        url = f"{self.base_url}/chat/completions"
+        with requests.post(url, headers=self._headers(), json={**payload, "stream": True},
+                           stream=True, timeout=(5, self.timeout)) as response:
+            if response.status_code in (400, 415, 422, 501):
+                # Older compatible servers may reject the stream parameter.
+                response.close()
+                with requests.post(url, headers=self._headers(), json=payload,
+                                   timeout=(5, self.timeout)) as fallback:
+                    fallback.raise_for_status()
+                    yield fallback.json()["choices"][0]["message"]["content"] or "", scale
+                return
+            response.raise_for_status()
+            if "application/json" in response.headers.get("Content-Type", ""):
+                yield response.json()["choices"][0]["message"]["content"] or "", scale
+                return
+            for raw in response.iter_lines(chunk_size=1):
+                if not raw or raw.startswith((b":", b"event:", b"id:", b"retry:")):
+                    continue
+                data = raw.removeprefix(b"data:").strip()
+                if data == b"[DONE]":
+                    return
+                event = json.loads(data)
+                if "error" in event:
+                    raise ValueError("model returned a stream error")
+                if not event.get("choices"):
+                    continue
+                choice = event["choices"][0]
+                reason = choice.get("finish_reason")
+                if reason and reason != "stop":
+                    raise ValueError(f"generation interrupted ({reason})")
+                delta = choice.get("delta", choice.get("message", {}))
+                if delta.get("content"):
+                    yield delta["content"], scale
+                finished = reason == "stop" or "message" in choice
+                if finished:
+                    return
+            raise ValueError("incomplete model stream")
 
 
 def extract_action_json(reply: str) -> dict | None:

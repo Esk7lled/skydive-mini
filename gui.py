@@ -6,20 +6,69 @@ needed — the launcher window shows live status and has Start/Stop.
 
 Two tabs:
   Agent    — task box, voice buttons, START/STOP, live status
-  Settings — learn mode ("remember websites and actions"), taught-name
-             manager (add/remove), learned_aliases.json location
+  Settings — voice, model, behavior, learned names and safety
 """
 
 import queue
 import re
 import threading
+import time
 
 # ---- theme ----
 # One shared palette (theme.py) so the launcher, blob and status bar
 # stay visually consistent. No hardcoded hex strings in this file.
 from theme import (BG, SURFACE, INPUT, FG, MUTED, DIM, ZINC, ACCENT,
-                   GREEN, RED, BLUE, GREEN_HI, RED_HI, BLUE_HI, ACCENT_HI,
-                   RED_TEXT, GREEN_TEXT, AMBER_TEXT, FONT, lighten, mix)
+                   GREEN, RED, BLUE, BORDER, HOVER, ON_COLOR, UI_FONT,
+                   STATUS_COLORS, FONT, mix)
+
+
+def _provider(url: str) -> str:
+    from ipaddress import ip_address
+    from urllib.parse import urlsplit
+    try:
+        host = urlsplit(url if "://" in url else "//" + url).hostname or ""
+        if host == "localhost" or host.endswith((".local", ".localhost")):
+            return "Local"
+        if ip_address(host).is_private:
+            return "Local"
+    except ValueError:
+        pass
+    return "Cloud"
+
+
+def _wrap_label(event):
+    width = max(80, event.width - 8)
+    if int(event.widget.cget("wraplength")) != width:
+        event.widget.configure(wraplength=width)
+
+
+def _style(root):
+    from tkinter import ttk
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    style.configure(".", background=BG, foreground=FG, font=(UI_FONT, 10),
+                    bordercolor=BG, lightcolor=BG, darkcolor=BG)
+    style.configure("TNotebook", borderwidth=0, tabmargins=0)
+    style.configure("TNotebook.Tab", padding=(18, 7), foreground=MUTED,
+                    font=(UI_FONT, 10, "bold"))
+    style.map("TNotebook.Tab", background=[("selected", SURFACE), ("active", HOVER)],
+              foreground=[("selected", ACCENT), ("active", FG)])
+    style.configure("TCombobox", padding=4, arrowcolor=ACCENT,
+                    background=HOVER, bordercolor=BORDER, insertcolor=FG)
+    style.map("TCombobox", fieldbackground=[("!disabled", INPUT)],
+              background=[("active", ZINC), ("!disabled", HOVER)],
+              foreground=[("!disabled", FG)], bordercolor=[("focus", ACCENT)])
+    style.configure("Vertical.TScrollbar", troughcolor=BG, background=ZINC,
+                    arrowcolor=MUTED, gripcount=0)
+    style.map("Vertical.TScrollbar", background=[("active", DIM)])
+    for key, color in (("background", INPUT), ("foreground", FG),
+                       ("selectBackground", ACCENT), ("selectForeground", BG)):
+        root.option_add("*TCombobox*Listbox." + key, color)
+    root.option_add("*Button.activeBackground", ZINC)
+    root.option_add("*Button.activeForeground", ON_COLOR)
+    root.option_add("*Button.borderWidth", 0)
+    root.option_add("*Button.padX", 9)
+    root.option_add("*Button.padY", 4)
 
 
 def _set_dpi_aware() -> None:
@@ -28,13 +77,19 @@ def _set_dpi_aware() -> None:
     try:
         import ctypes
         # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
-        ctypes.windll.shcore.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-    except Exception:  # noqa: BLE001 - older Windows / best-effort
-        try:
-            import ctypes
-            ctypes.windll.shcore.SetProcessDpiAwareness(2)
-        except Exception:  # noqa: BLE001
-            pass
+        user32 = ctypes.windll.user32
+        context = ctypes.c_void_p(-4)
+        if user32.SetProcessDpiAwarenessContext(context):
+            return
+        # A library may have set process awareness before the launcher opened.
+        if user32.SetThreadDpiAwarenessContext(context):
+            return
+    except (AttributeError, OSError):
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except (AttributeError, OSError):
+        pass
 
 
 def _config_path():
@@ -50,8 +105,8 @@ def _icon_path():
     import sys
     from pathlib import Path
     if getattr(sys, "frozen", False):
-        return Path(getattr(sys, "_MEIPASS", "")) / "skydive-mini.ico"
-    return Path(__file__).parent / "skydive-mini.ico"
+        return Path(getattr(sys, "_MEIPASS", "")) / "skydive-swift.ico"
+    return Path(__file__).parent / "skydive-swift.ico"
 
 
 def _read_config() -> dict:
@@ -82,14 +137,20 @@ class Launcher:
         self._teach_q: queue.Queue = queue.Queue()
         self._build_args = build_args  # callable(task, ...) -> Namespace
         self._root = None
-        self._auto_start = False  # set by the voice worker; consumed by _poll
+        self._utterances = queue.Queue()  # finalized idle speech for Tk
         self._voice_queue: queue.Queue = queue.Queue()  # mid-task voice notes
         self._agent_running = False
         self._listener = None  # voice.ContinuousListener, created on demand
         self._blob = None  # blob.BlobOverlay, created on first minimize
         self._blob_mode = False
         self._found_models = []  # model files found by the drive search
-        self._caret_i = 0
+        self._geometry_job = None
+        self._button_state = None
+        self._pressed = self._hover = False
+        self._release_job = None
+        self._server_models = []
+        self._model_request = 0
+        self._model_results = queue.Queue()
         self._pulse_job = None  # after() job id for the START-button pulse
         self._hotkey_q: queue.Queue = queue.Queue()  # global hotkey events
         self._learn_var = None
@@ -97,9 +158,11 @@ class Launcher:
 
     # ---- overlay API used by run_agent ----
     def post_status(self, text: str, severity: str | None = None) -> None:
-        """Queue a status line. `severity` is optional: 'error' | 'done' |
-        'voice' | 'info'. When omitted the GUI infers it from the text."""
+        """Use a theme severity or infer the status color from the text."""
         self._status_q.put((text, severity))
+
+    def overlay_bounds(self):
+        return self._blob.bounds if self._blob_mode and self._blob else None
 
     def request_stop(self) -> None:
         self.stop_event.set()
@@ -111,8 +174,12 @@ class Launcher:
         result = {"ok": False}
         answered = threading.Event()
         self._confirm_q.put((prompt, result, answered))
-        answered.wait(timeout=60.0)
-        return result["ok"]
+        deadline = time.monotonic() + 60
+        while not answered.wait(.1):
+            if self.stop_event.is_set() or time.monotonic() >= deadline:
+                answered.set()
+                return False
+        return result["ok"] and not self.stop_event.is_set()
 
     # ---- teach hook (called from the agent thread in learn mode) ----
     def _teach_hook(self, name: str):
@@ -134,12 +201,16 @@ class Launcher:
         root = tk.Tk()
         self._root = root
         root.title("Skydive-mini")
-        # remember the window position/size between runs
-        geom = _read_config().get("window_geometry", "680x540+200+120")
-        try:
-            root.geometry(geom)
-        except Exception:  # noqa: BLE001 - fall back to default size
-            root.geometry("680x540")
+        _style(root)
+        scale = root.winfo_fpixels("1i") / 96
+        root.minsize(round(530 * scale), round(480 * scale))
+        self._geometry = _read_config().get("window_geometry")
+        if isinstance(self._geometry, str) and re.fullmatch(
+                r"[1-9]\d{1,4}x[1-9]\d{1,4}([+-]-?\d{1,6}){2}", self._geometry):
+            root.geometry(self._geometry)
+        else:
+            root.geometry(f"{round(680 * scale)}x{round(540 * scale)}")
+        root.protocol("WM_DELETE_WINDOW", self._close)
         root.configure(bg=BG)
         root.bind("<Configure>", self._on_configure)
         try:
@@ -148,11 +219,10 @@ class Launcher:
             pass
 
         nb = ttk.Notebook(root)
-        nb.pack(fill="both", expand=True, padx=8, pady=(8, 0))
         agent_tab = tk.Frame(nb, bg=BG)
         settings_tab = tk.Frame(nb, bg=BG)
         nb.add(agent_tab, text="  Agent  ")
-        nb.add(settings_tab, text="  ⚙ Settings  ")
+        nb.add(settings_tab, text="  Settings  ")
 
         self._build_agent_tab(agent_tab)
         self._build_settings_tab(settings_tab)
@@ -166,10 +236,13 @@ class Launcher:
 
         # status bar — visible on both tabs
         self._status = tk.Label(
-            root, text="idle — press ESC twice during a task to stop it",
-            bg=BG, fg=FG, font=("Consolas", 9),
-            wraplength=640, justify="left")
-        self._status.pack(fill="x", padx=14, pady=(4, 8))
+            root, text="Ready  •  Press Esc twice to stop a task",
+            bg=SURFACE, fg=MUTED, font=(UI_FONT, 10), padx=18, pady=9,
+            anchor="w", justify="left")
+        self._status.pack(side="bottom", fill="x")
+        self._status.bind("<Configure>", lambda e: self._status.configure(
+            wraplength=max(100, e.width - 40)))
+        nb.pack(fill="both", expand=True, padx=12, pady=(10, 8))
 
         # wire learn mode: config -> resolver + checkbox
         actions.set_teach_hook(self._teach_hook)
@@ -211,122 +284,124 @@ class Launcher:
             pass
 
     def _on_configure(self, event) -> None:
-        """Persist the window geometry when the user resizes/moves it."""
-        if event.widget is self._root and event.widget.state() != "iconic":
-            try:
-                _save_config_key("window_geometry", event.widget.geometry())
-            except Exception:  # noqa: BLE001 - best-effort
-                pass
-
-    @staticmethod
-    def _bind_hover(btn, base=None, hover=None) -> None:
-        """Lighten a flat button on hover, restore on leave. The hover
-        colour is derived from the button's own base colour so a green
-        START button hovers lighter-green, never zinc-grey."""
-        if base is None:
-            base = btn.cget("bg")
-        if hover is None:
-            try:
-                hover = lighten(base, 0.22)
-            except Exception:  # noqa: BLE001 - non-hex bg (e.g. system)
-                hover = "#27272a"
-
-        def _on_enter(_e):
-            try:
-                btn.configure(bg=hover)
-            except Exception:  # noqa: BLE001
-                pass
-
-        def _on_leave(_e):
-            try:
-                btn.configure(bg=base)
-            except Exception:  # noqa: BLE001
-                pass
-
-        btn.bind("<Enter>", _on_enter)
-        btn.bind("<Leave>", _on_leave)
-
-    def _pulse_btn(self) -> None:
-        """Gently pulse the big button's background while a task/listening is
-        active so the user can see at a glance that Skydive is live."""
-        try:
-            active = self._is_active()
-        except Exception:  # noqa: BLE001
-            active = False
-        if not active or self._root is None:
-            self._pulse_job = None
+        if event.widget is not self._root or self._root.state() != "normal":
             return
+        geometry = self._root.geometry()
+        if geometry == self._geometry:
+            return
+        self._geometry = geometry
+        if self._geometry_job:
+            self._root.after_cancel(self._geometry_job)
+        self._geometry_job = self._root.after(350, self._save_geometry)
+
+    def _save_geometry(self):
+        self._geometry_job = None
+        _save_config_key("window_geometry", self._geometry)
+
+    def _close(self):
+        self.stop_event.set()
+        if self._listener and self._listener.running:
+            self._listener.stop()
+        if self._blob:
+            self._blob.hide()
+        if self._geometry_job:
+            self._root.after_cancel(self._geometry_job)
+            self._save_geometry()
+        self._root.destroy()
+
+    def _press(self, event):
+        if self._release_job:
+            self._root.after_cancel(self._release_job)
+            self._release_job = None
+        self._pressed = True
+        self._paint_button()
+
+    def _release(self, event):
+        if self._pressed and not self._release_job:
+            self._release_job = self._root.after(85, self._finish_press)
+
+    def _finish_press(self):
+        self._release_job = None
+        self._pressed = False
+        self._paint_button()
+
+    def _button_hover(self, inside):
+        self._hover = inside
+        self._paint_button()
+
+    def _paint_button(self):
         import math
         import time
-        phase = (time.time() * 1.4) % 1.0
-        t = 0.5 - 0.5 * math.cos(2 * math.pi * phase)  # 0..1..0
-        base = RED if self._is_active() else GREEN
-        # pulse toward a lightened version of the button's OWN colour so
-        # the pulse stays on-hue instead of going muddy grey
-        try:
-            self._main_btn.configure(bg=mix(base, lighten(base, 0.5), t * 0.7))
-        except Exception:  # noqa: BLE001
-            pass
-        self._pulse_job = self._root.after(110, self._pulse_btn)
+        active, listening, _ = self._button_state
+        base = RED if active else GREEN
+        glow = 0.28 + 0.16 * math.sin(time.monotonic() * 2.5) if listening else 0
+        color = mix(base, BG, .3) if self._pressed else mix(
+            base, ON_COLOR, (.09 if self._hover else 0) + glow * .12)
+        self._ring.configure(bg=mix(BG, ACCENT, glow))
+        self._main_btn.configure(bg=color, activebackground=color,
+                                 relief="sunken" if self._pressed else "flat")
+
+    def _pulse_btn(self):
+        self._paint_button()
+        self._pulse_job = self._root.after(50, self._pulse_btn)
 
     def _build_agent_tab(self, parent) -> None:
         import tkinter as tk
         import tkinter.ttk as ttk
 
-        tk.Label(parent, text="SKYDIVE-MINI", bg=BG, fg=ACCENT,
-                 font=("Consolas", 13, "bold")).pack(anchor="w", padx=14,
-                                                    pady=(12, 0))
-        tk.Label(parent, text="Tell the agent what to do on your computer:",
-                 bg=BG, fg=MUTED,
-                 font=("Consolas", 9)).pack(anchor="w", padx=14)
+        header = tk.Frame(parent, bg=BG)
+        header.pack(fill="x", padx=16, pady=(12, 8))
+        tk.Label(header, text="Skydive-mini", bg=BG, fg=FG,
+                 font=(UI_FONT, 17, "bold")).pack(side="left")
+        tk.Label(header, text="Enter to run a typed task", bg=BG, fg=MUTED,
+                 font=(UI_FONT, 10)).pack(side="right")
 
-        self._task = tk.Text(parent, height=4, bg=INPUT, fg=FG,
-                             insertbackground=FG,
-                             font=("Consolas", 10), relief="flat")
-        self._task.pack(fill="x", padx=14, pady=8)
-        self._task.insert("1.0", "Open Notepad and type hello world")
+        self._ring = tk.Frame(parent, bg=BG)
+        self._ring.pack(side="bottom", pady=(12, 16))
+        self._main_btn = tk.Button(
+            self._ring, command=self._on_main_toggle, fg=ON_COLOR,
+            font=(UI_FONT, 16, "bold"), width=19, pady=10,
+            borderwidth=2, cursor="hand2", highlightcolor=ACCENT)
+        self._main_btn.pack(padx=3, pady=3)
+        self._main_btn.bind("<Enter>", lambda e: self._button_hover(True))
+        self._main_btn.bind("<Leave>", lambda e: self._button_hover(False))
+        self._main_btn.bind("<ButtonPress-1>", self._press)
+        self._main_btn.bind("<ButtonRelease-1>", self._release)
+        self._main_btn.bind("<KeyPress-space>", self._press)
+        self._main_btn.bind("<KeyRelease-space>", self._release)
+        self._button_hint = tk.Label(parent, bg=BG, fg=MUTED, font=(UI_FONT, 10))
+        self._button_hint.pack(side="bottom")
+        self._update_main_btn()
 
         opts = tk.Frame(parent, bg=BG)
-        opts.pack(anchor="w", padx=14)
+        opts.pack(side="bottom", fill="x", padx=16, pady=(8, 12))
+        opts.columnconfigure(0, weight=1)
         self._dry = tk.BooleanVar(value=False)
-        tk.Checkbutton(opts, text="Dry run (show actions, don't execute)",
-                       variable=self._dry, bg=BG, fg=MUTED,
-                       selectcolor=INPUT, activebackground=BG,
-                       activeforeground=FG,
-                       font=("Consolas", 9)).pack(side="left", padx=(0, 16))
         self._speak = tk.BooleanVar(value=True)
-        tk.Checkbutton(opts, text="Speak outcomes aloud (off = only the blob textbox)",
-                       variable=self._speak, bg=BG, fg=MUTED,
-                       selectcolor=INPUT, activebackground=BG,
-                       activeforeground=FG,
-                       font=("Consolas", 9)).pack(side="left")
+        self._confirm = tk.BooleanVar(value=bool(_read_config().get("confirmations", True)))
+        for row, col, label, var in (
+                (0, 0, "Dry run (preview only)", self._dry),
+                (0, 1, "Speak outcomes aloud", self._speak),
+                (1, 0, "Ask before risky actions", self._confirm)):
+            tk.Checkbutton(opts, text=label, variable=var, bg=BG, fg=FG,
+                           selectcolor=INPUT, activebackground=BG,
+                           activeforeground=ACCENT, font=(UI_FONT, 10)
+                           ).grid(row=row, column=col, sticky="w", pady=2)
+        modes = tk.Frame(opts, bg=BG)
+        modes.grid(row=1, column=1, sticky="w")
+        tk.Label(modes, text="Mode", bg=BG, fg=MUTED,
+                 font=(UI_FONT, 10)).pack(side="left")
+        self._mode = tk.StringVar(value=_read_config().get("mode") or "background")
+        ttk.Combobox(modes, textvariable=self._mode, width=12,
+                     values=("background", "drive", "guide"),
+                     state="readonly", font=(UI_FONT, 10)).pack(side="left", padx=6)
 
-        opts2 = tk.Frame(parent, bg=BG)
-        opts2.pack(anchor="w", padx=14, pady=(6, 0))
-        self._confirm = tk.BooleanVar(value=True)
-        tk.Checkbutton(opts2, text="Safety gate (ask before risky actions)",
-                       variable=self._confirm, bg=BG, fg=MUTED,
-                       selectcolor=INPUT, activebackground=BG,
-                       activeforeground=FG,
-                       font=("Consolas", 9)).pack(side="left", padx=(0, 16))
-        tk.Label(opts2, text="Mode:", bg=BG, fg=MUTED,
-                 font=("Consolas", 9)).pack(side="left")
-        self._mode = tk.StringVar(value="background")
-        mode_box = ttk.Combobox(opts2, textvariable=self._mode, width=12,
-                                values=("background", "drive", "guide"),
-                                state="readonly", font=("Consolas", 9))
-        mode_box.pack(side="left", padx=(6, 0))
-
-        # one big toggle button: START <-> STOP
-        btns = tk.Frame(parent, bg=BG)
-        btns.pack(pady=12)
-        self._main_btn = tk.Button(
-            btns, text="▶  START", command=self._on_main_toggle,
-            bg=GREEN, fg="white", font=("Consolas", 16, "bold"),
-            relief="flat", width=20, cursor="hand2")
-        self._main_btn.pack()
-        self._bind_hover(self._main_btn)
-        self._pulse_job = None
+        self._task = tk.Text(parent, height=3, bg=SURFACE, fg=FG, wrap="word",
+                             insertbackground=ACCENT, padx=12, pady=10,
+                             highlightthickness=1, highlightbackground=BORDER,
+                             highlightcolor=ACCENT, font=(FONT, 11), relief="flat")
+        self._task.pack(fill="both", expand=True, padx=16)
+        self._task.insert("1.0", "Open Notepad and type hello world")
 
         # typing a task and pressing Enter runs it too
         self._task.bind("<Return>",
@@ -340,7 +415,7 @@ class Launcher:
         card = tk.Frame(parent, bg=SURFACE)
         card.pack(fill="x", padx=14, pady=(8, 0))
         tk.Label(card, text=title, bg=SURFACE, fg=ACCENT,
-                 font=(FONT, 10, "bold")).pack(anchor="w", padx=10, pady=(8, 0))
+                 font=(UI_FONT, 11, "bold")).pack(anchor="w", padx=10, pady=(8, 0))
         inner = tk.Frame(card, bg=SURFACE)
         inner.pack(fill="x", padx=10, pady=(4, 10))
         return inner
@@ -370,88 +445,128 @@ class Launcher:
         import tkinter.ttk as ttk
         import actions
 
-        tk.Label(parent, text="SETTINGS", bg=BG, fg=ACCENT,
-                 font=(FONT, 13, "bold")).pack(anchor="w", padx=14,
-                                               pady=(12, 0))
+        canvas = tk.Canvas(parent, bg=BG, highlightthickness=0, yscrollincrement=20)
+        bar = ttk.Scrollbar(parent, command=canvas.yview)
+        canvas.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        parent = tk.Frame(canvas, bg=BG)
+        content = canvas.create_window(0, 0, window=parent, anchor="nw")
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(content, width=e.width))
+        parent.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+
+        def scroll(event):
+            if canvas.winfo_ismapped() and str(event.widget).startswith(str(canvas)):
+                canvas.yview_scroll(-int(event.delta / 120) * 3, "units")
+
+        self._root.bind("<MouseWheel>", scroll, add="+")
+
+        vcard = self._card(parent, "Voice")
+        vrow = tk.Frame(vcard, bg=SURFACE)
+        vrow.pack(fill="x")
+        tk.Label(vrow, text="Whisper model", bg=SURFACE, fg=MUTED,
+                 font=(UI_FONT, 10)).pack(side="left")
+        self._whisper_var = tk.StringVar(value=_read_config().get("whisper_model", "base"))
+        ttk.Combobox(vrow, textvariable=self._whisper_var, width=10,
+                     values=("tiny", "base", "small", "medium"),
+                     state="readonly", font=(UI_FONT, 10)).pack(side="left", padx=8)
+        tk.Button(vrow, text="Save", command=self._on_save_voice, bg=GREEN,
+                  fg=ON_COLOR, font=(UI_FONT, 9, "bold"), relief="flat",
+                  cursor="hand2").pack(side="left")
+        tk.Button(vrow, text="Test voice", command=self._test_voice, bg=BLUE,
+                  fg=ON_COLOR, font=(UI_FONT, 9, "bold"), relief="flat",
+                  cursor="hand2").pack(side="right")
 
         # --- MODEL card ---
-        mcard = self._card(parent, "MODEL")
+        mcard = self._card(parent, "Model")
         mrow = tk.Frame(mcard, bg=SURFACE)
         mrow.pack(anchor="w", fill="x")
         tk.Label(mrow, text="Model:", bg=SURFACE, fg=MUTED,
-                 font=(FONT, 9)).pack(side="left")
+                 font=(UI_FONT, 9)).pack(side="left")
         self._model_var = tk.StringVar(value=_read_config().get("model", ""))
-        self._model_box = ttk.Combobox(mrow, textvariable=self._model_var,
-                                        width=38, font=(FONT, 9))
-        self._model_box.pack(side="left", padx=(6, 8))
+        self._model_box = tk.Entry(mrow, textvariable=self._model_var, width=15,
+                                   bg=INPUT, fg=FG, insertbackground=FG, relief="flat",
+                                   highlightthickness=1, highlightbackground=BORDER,
+                                   highlightcolor=ACCENT, font=(UI_FONT, 10))
+        self._model_box.pack(side="left", fill="x", expand=True, padx=(6, 8))
         tk.Button(mrow, text="Search drive", command=self._on_search_models,
-                  bg=BLUE, fg="white", font=(FONT, 9, "bold"),
+                  bg=BLUE, fg=ON_COLOR, font=(UI_FONT, 9, "bold"),
                   relief="flat", cursor="hand2").pack(side="left", padx=(0, 6))
         tk.Button(mrow, text="Save", command=self._on_save_model,
-                  bg=GREEN, fg="white", font=(FONT, 9, "bold"),
+                  bg=GREEN, fg=ON_COLOR, font=(UI_FONT, 9, "bold"),
                   relief="flat", cursor="hand2").pack(side="left")
 
+        planrow = tk.Frame(mcard, bg=SURFACE)
+        planrow.pack(fill="x", pady=(6, 0))
+        tk.Label(planrow, text="Planner (optional)", fg=MUTED, bg=SURFACE,
+                 font=(UI_FONT, 9)).pack(side="left")
+        self._planner_var = tk.StringVar(value=_read_config().get("planner_model") or "")
+        self._planner_box = ttk.Combobox(planrow, textvariable=self._planner_var,
+                                         font=(UI_FONT, 9), width=16)
+        self._planner_box.pack(side="left", expand=True, fill="x", padx=(8, 4))
+        tk.Button(planrow, text="Clear", bg=ZINC, fg=ON_COLOR, relief="flat",
+                  command=lambda: self._planner_var.set(""), cursor="hand2",
+                  font=(UI_FONT, 9)).pack(side="right")
+        tk.Label(mcard, text="Leave blank for one model. A second vision model plans each step.",
+                 bg=SURFACE, fg=MUTED, font=(UI_FONT, 9)).pack(anchor="w")
         erow = tk.Frame(mcard, bg=SURFACE)
         erow.pack(anchor="w", pady=(6, 0), fill="x")
         tk.Label(erow, text="API base:", bg=SURFACE, fg=MUTED,
-                 font=(FONT, 9)).pack(side="left")
+                 font=(UI_FONT, 9)).pack(side="left")
         self._base_url_var = tk.StringVar(
             value=_read_config().get("base_url", "http://localhost:1234/v1"))
-        tk.Entry(erow, textvariable=self._base_url_var, width=34, bg=INPUT,
+        tk.Entry(erow, textvariable=self._base_url_var, width=18, bg=INPUT,
                  fg=FG, insertbackground=FG,
-                 font=(FONT, 9), relief="flat",
-                 highlightthickness=1, highlightbackground=SURFACE,
-                 highlightcolor=ACCENT).pack(side="left", padx=(6, 8))
+                 font=(UI_FONT, 9), relief="flat",
+                 highlightthickness=1, highlightbackground=BORDER,
+                 highlightcolor=ACCENT).pack(side="left", fill="x", expand=True, padx=(6, 8))
         tk.Label(erow, text="API key:", bg=SURFACE, fg=MUTED,
-                 font=(FONT, 9)).pack(side="left")
+                 font=(UI_FONT, 9)).pack(side="left")
         self._api_key_var = tk.StringVar(value=_read_config().get("api_key", ""))
-        tk.Entry(erow, textvariable=self._api_key_var, width=20, bg=INPUT,
+        tk.Entry(erow, textvariable=self._api_key_var, width=12, bg=INPUT,
                  fg=FG, insertbackground=FG, show="*",
-                 font=(FONT, 9), relief="flat",
-                 highlightthickness=1, highlightbackground=SURFACE,
-                 highlightcolor=ACCENT).pack(side="left", padx=(6, 0))
-        tk.Label(mcard, text="local (LM Studio / ollama) or cloud (OpenAI, "
-                             "OpenRouter, Anthropic…) — any OpenAI-compatible "
-                             "endpoint",
-                 bg=SURFACE, fg=DIM,
-                 font=(FONT, 9)).pack(anchor="w", pady=(4, 0))
+                 font=(UI_FONT, 9), relief="flat",
+                 highlightthickness=1, highlightbackground=BORDER,
+                 highlightcolor=ACCENT).pack(side="left", fill="x", expand=True, padx=(6, 0))
+        # inference mode: HTTP server vs direct in-process GGUF loading
+        irow = tk.Frame(mcard, bg=SURFACE)
+        irow.pack(anchor="w", pady=(6, 0))
+        tk.Label(irow, text="Run model:", bg=SURFACE, fg=MUTED,
+                 font=(UI_FONT, 9)).pack(side="left")
+        self._inference_var = tk.StringVar(
+            value=str(_read_config().get("inference", "http")).lower())
+        for text, val in (("via server (HTTP)", "http"),
+                          ("directly (in-process)", "direct")):
+            tk.Radiobutton(irow, text=text, value=val,
+                           variable=self._inference_var,
+                           command=self._on_inference_toggle,
+                           bg=SURFACE, fg=FG, selectcolor=INPUT,
+                           activebackground=SURFACE, activeforeground=FG,
+                           font=(UI_FONT, 9)).pack(side="left", padx=(8, 0))
+        tk.Label(irow, text="direct = no LM Studio needed",
+                 bg=SURFACE, fg=MUTED, font=(UI_FONT, 8)).pack(side="left", padx=(10, 0))
+        self._model_summary = tk.Label(mcard, bg=SURFACE, fg=ACCENT, anchor="w",
+                                       font=(UI_FONT, 10, "bold"))
+        self._model_summary.pack(fill="x", pady=(6, 0))
+        self._model_summary.bind("<Configure>", _wrap_label)
+        self._show_active_model()
 
         # two-state caret: ▶ collapsed / ▼ open
         crow = tk.Frame(mcard, bg=SURFACE)
-        crow.pack(anchor="w", pady=(6, 0))
+        crow.pack(anchor="w", fill="x", pady=(6, 0))
         self._caret_btn = tk.Button(crow, text="▶", command=self._on_caret,
-                                    bg=ZINC, fg="white",
+                                    bg=ZINC, fg=ON_COLOR,
                                     font=(FONT, 10, "bold"), relief="flat",
                                     width=3, cursor="hand2")
         self._caret_btn.pack(side="left")
         tk.Label(crow, text="available models (server + drive search)",
                  bg=SURFACE, fg=MUTED,
-                 font=(FONT, 9)).pack(side="left", padx=(8, 0))
+                 font=(UI_FONT, 9)).pack(side="left", padx=(8, 0))
         self._model_list_frame = tk.Frame(mcard, bg=INPUT)
         self._model_list_inner = tk.Frame(self._model_list_frame, bg=INPUT)
         # pack the outer frame NOW so it sits in the right place in the pack
         # stack; visibility is toggled by packing/unpacking the inner frame
-        self._model_list_frame.pack(anchor="w", pady=(4, 0))
-
-        # --- VOICE card ---
-        vcard = self._card(parent, "VOICE (speech-to-text)")
-        vrow = tk.Frame(vcard, bg=SURFACE)
-        vrow.pack(anchor="w", fill="x")
-        tk.Label(vrow, text="Whisper model:", bg=SURFACE, fg=MUTED,
-                 font=(FONT, 9)).pack(side="left")
-        self._whisper_var = tk.StringVar(
-            value=_read_config().get("whisper_model", "base"))
-        ttk.Combobox(vrow, textvariable=self._whisper_var, width=12,
-                     values=("tiny", "base", "small", "medium"),
-                     state="readonly", font=(FONT, 9)).pack(side="left",
-                                                            padx=(6, 8))
-        tk.Label(vrow, text="tiny=fastest · small=most accurate",
-                 bg=SURFACE, fg=DIM,
-                 font=(FONT, 9)).pack(side="left")
-        tk.Button(vrow, text="Save", command=self._on_save_voice,
-                  bg=GREEN, fg="white", font=(FONT, 9, "bold"),
-                  relief="flat", cursor="hand2").pack(side="left",
-                                                      padx=(8, 0))
+        self._model_list_frame.pack(fill="x", pady=(4, 0))
 
         # barge-in + UI sounds toggles (both persist to config.json)
         crow2 = tk.Frame(vcard, bg=SURFACE)
@@ -459,86 +574,87 @@ class Launcher:
         self._bargein_var = tk.BooleanVar(
             value=bool(_read_config().get("barge_in", True)))
         tk.Checkbutton(
-            crow2, text="Barge-in (talk over the voice — it stops and listens)",
+            crow2, text="Interrupt speech by talking",
             variable=self._bargein_var, command=self._on_bargein_toggle,
             bg=SURFACE, fg=MUTED, selectcolor=INPUT,
             activebackground=SURFACE, activeforeground=FG,
-            font=(FONT, 9)).pack(side="left", padx=(0, 16))
+            font=(UI_FONT, 9)).pack(side="left", padx=(0, 16))
         self._sounds_var = tk.BooleanVar(
             value=bool(_read_config().get("sounds", False)))
         tk.Checkbutton(
-            crow2, text="UI sounds (chime on done, tone on error)",
+            crow2, text="Play status sounds",
             variable=self._sounds_var, command=self._on_sounds_toggle,
             bg=SURFACE, fg=MUTED, selectcolor=INPUT,
             activebackground=SURFACE, activeforeground=FG,
-            font=(FONT, 9)).pack(side="left")
+            font=(UI_FONT, 9)).pack(side="left")
 
-        # --- LEARN card ---
-        lcard = self._card(parent, "LEARN (remember names)")
+        safety = self._card(parent, "Safety")
+        tk.Checkbutton(safety, text="Ask before risky actions", variable=self._confirm,
+                       bg=SURFACE, fg=FG, selectcolor=INPUT, activebackground=SURFACE,
+                       activeforeground=ACCENT, font=(UI_FONT, 10)).pack(anchor="w")
+        tk.Label(safety, text="Press Esc twice during a task to stop it.",
+                 bg=SURFACE, fg=MUTED, font=(UI_FONT, 9)).pack(anchor="w", padx=4)
+
+        lcard = self._card(parent, "Behavior")
+        self._adaptive = tk.BooleanVar(value=_read_config().get("adaptive_wait", True))
+        tk.Checkbutton(
+            lcard, text="Wait for the screen to settle after actions",
+            variable=self._adaptive, bg=SURFACE, fg=FG, selectcolor=INPUT,
+            command=lambda: _save_config_key("adaptive_wait", self._adaptive.get()),
+            activebackground=SURFACE, activeforeground=ACCENT,
+            font=(UI_FONT, 9)).pack(anchor="w")
         self._learn_var = tk.BooleanVar(value=False)
         tk.Checkbutton(
             lcard,
-            text="Remember new names (learn mode)\n"
-                 "When you say an unknown name, ask what it means and\n"
-                 "remember it — teaches websites AND app actions.",
+            text="Learn mode — ask what unknown names mean and remember them",
             variable=self._learn_var, command=self._on_learn_toggle,
             bg=SURFACE, fg=MUTED, selectcolor=INPUT,
             activebackground=SURFACE, activeforeground=FG,
-            font=(FONT, 9), justify="left").pack(anchor="w")
+            font=(UI_FONT, 9), justify="left").pack(anchor="w")
 
         row = tk.Frame(lcard, bg=SURFACE)
-        row.pack(anchor="w", pady=(6, 0))
+        row.pack(anchor="w", fill="x", pady=(6, 0))
         tk.Label(row, text="Teach a name:", bg=SURFACE, fg=MUTED,
-                 font=(FONT, 9)).pack(side="left")
-        self._teach_name = tk.Entry(row, width=20, bg=INPUT, fg=FG,
+                 font=(UI_FONT, 9)).pack(side="left")
+        self._teach_name = tk.Entry(row, width=12, bg=INPUT, fg=FG,
                                     insertbackground=FG,
-                                    font=(FONT, 9), relief="flat",
+                                    font=(UI_FONT, 9), relief="flat",
                                     highlightthickness=1,
-                                    highlightbackground=SURFACE,
+                                    highlightbackground=BORDER,
                                     highlightcolor=ACCENT)
-        self._teach_name.pack(side="left", padx=(8, 4))
+        self._teach_name.pack(side="left", fill="x", expand=True, padx=(8, 4))
         self._ghost(self._teach_name, "spoken name")
         tk.Label(row, text="→", bg=SURFACE, fg=MUTED,
-                 font=(FONT, 9)).pack(side="left")
-        self._teach_target = tk.Entry(row, width=30, bg=INPUT,
+                 font=(UI_FONT, 9)).pack(side="left")
+        self._teach_target = tk.Entry(row, width=16, bg=INPUT,
                                       fg=FG,
                                       insertbackground=FG,
-                                      font=(FONT, 9), relief="flat",
+                                      font=(UI_FONT, 9), relief="flat",
                                       highlightthickness=1,
-                                      highlightbackground=SURFACE,
+                                      highlightbackground=BORDER,
                                       highlightcolor=ACCENT)
-        self._teach_target.pack(side="left", padx=(4, 8))
+        self._teach_target.pack(side="left", fill="x", expand=True, padx=(4, 8))
         self._ghost(self._teach_target, "app name, website or path")
         tk.Button(row, text="Add", command=self._on_teach_add, bg=BLUE,
-                  fg="white", font=(FONT, 9, "bold"), relief="flat",
+                  fg=ON_COLOR, font=(UI_FONT, 9, "bold"), relief="flat",
                   cursor="hand2").pack(side="left")
 
-        # --- learned list (scrollable) ---
-        tk.Label(lcard, text="Taught names:", bg=SURFACE, fg=MUTED,
-                 font=(FONT, 9)).pack(anchor="w", pady=(8, 0))
-        list_frame = tk.Frame(lcard, bg=INPUT)
-        list_frame.pack(fill="both", expand=True, pady=(4, 0))
-        canvas = tk.Canvas(list_frame, bg=INPUT, highlightthickness=0)
-        scrollbar = tk.Scrollbar(list_frame, orient="vertical",
-                                 command=canvas.yview)
-        self._learned_inner = tk.Frame(canvas, bg=INPUT)
-        self._learned_inner.bind(
-            "<Configure>",
-            lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.create_window((0, 0), window=self._learned_inner, anchor="nw")
-        canvas.configure(yscrollcommand=scrollbar.set)
-        canvas.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
-        canvas.bind("<Enter>", lambda e: canvas.bind_all(
-            "<MouseWheel>",
-            lambda e: canvas.yview_scroll(int(-e.delta / 120), "units")))
-        canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
-
+        self._learned_inner = tk.Frame(lcard, bg=INPUT)
+        self._learned_inner.pack(fill="x", pady=(8, 0))
         self._refresh_learned_list()
+        path = tk.Label(lcard, text=f"Saved in {actions._learned_path()}",
+                        bg=SURFACE, fg=MUTED, justify="left", anchor="w",
+                        font=(UI_FONT, 9))
+        path.pack(fill="x", pady=(6, 0))
+        path.bind("<Configure>", _wrap_label)
 
-        tk.Label(parent, text=f"saved in: {actions._learned_path()}",
-                 bg=BG, fg=DIM,
-                 font=(FONT, 9)).pack(anchor="w", padx=14, pady=(4, 8))
+    def _test_voice(self):
+        try:
+            import voice
+            voice.speak("Hello, this is Skydive mini. This is a voice test.")
+            self.post_status("Voice preview requested", "info")
+        except Exception as exc:
+            self.post_status(f"Voice preview failed: {exc}", "error")
 
     # ---- model settings actions ----
     def _on_caret(self) -> None:
@@ -548,8 +664,8 @@ class Launcher:
             self._model_list_inner.pack_forget()
             self._caret_btn.config(text="▶")
         else:
-            self._populate_model_list()
-            self._model_list_inner.pack(anchor="w", pady=4)
+            self._load_models()
+            self._model_list_inner.pack(fill="x", pady=4)
             self._caret_btn.config(text="▼")
 
     def _on_search_models(self) -> None:
@@ -582,8 +698,47 @@ class Launcher:
         if self._root is not None:
             self._root.after(0, self._refresh_model_list_if_open)
 
+    def _show_active_model(self):
+        from pathlib import Path
+        cfg = _read_config()
+        self._active_model = cfg.get("model") or ""
+        self._active_url = cfg.get("base_url") or "http://localhost:1234/v1"
+        local_file = Path(self._active_model).is_absolute()
+        direct = str(cfg.get("inference", "http")).lower() == "direct"
+        provider = "Local" if local_file else (
+            "Direct (in-process)" if direct else _provider(self._active_url))
+        name = Path(self._active_model).name if local_file else self._active_model
+        summary = f"✓  {provider}   ·   {name or 'Automatic selection'}"
+        if cfg.get("planner_model"):
+            summary += "   ·   Planner " + cfg["planner_model"]
+        self._model_summary.configure(text=summary)
+
+    def _load_models(self):
+        self._model_request += 1
+        request = self._model_request
+        self._server_models = []
+        url = self._base_url_var.get().strip()
+        key = self._api_key_var.get().strip()
+        self._server_url = url
+        self._loading_models = True
+        self._populate_model_list()
+
+        def fetch():
+            try:
+                if str(_read_config().get("inference", "http")).lower() == "direct":
+                    from localmodel import LocalModelClient
+                    models = LocalModelClient("").list_models()
+                else:
+                    from vision import VisionClient
+                    models = VisionClient(url, "", key).list_models()
+            except Exception:
+                models = []
+            self._model_results.put((request, models))
+
+        threading.Thread(target=fetch, daemon=True).start()
+
     def _refresh_model_list_if_open(self) -> None:
-        if self._model_list_inner.winfo_ismapped():
+        if self._model_list_inner.winfo_manager():
             self._populate_model_list()
 
     def _populate_model_list(self) -> None:
@@ -592,48 +747,57 @@ class Launcher:
         inner = self._model_list_inner
         for child in inner.winfo_children():
             child.destroy()
-        rows = []
-        # models the local server currently knows about
-        try:
-            from vision import VisionClient
-            vc = VisionClient(self._base_url_var.get().strip(), "",
-                              self._api_key_var.get().strip())
-            for m in vc.list_models():
-                rows.append((f"server  {m}", m))
-        except Exception:  # noqa: BLE001
-            pass
+        provider = _provider(self._server_url)
+        same_server = self._server_url.rstrip("/") == self._active_url.rstrip("/")
+        rows = [(f"{provider}  ·  {m}", m, same_server and m == self._active_model)
+                for m in self._server_models]
+        if self._loading_models:
+            tk.Label(inner, text="Checking server…", bg=INPUT, fg=MUTED,
+                     font=(UI_FONT, 9)).pack(anchor="w", padx=8)
         # model files found on the drive
         for path in self._found_models:
             name = Path(path).name
             try:
                 mb = Path(path).stat().st_size / 1e6
-                rows.append((f"drive  {name}  ({mb:,.0f} MB)", path))
-            except Exception:  # noqa: BLE001
-                rows.append((f"drive  {name}", path))
-        if not rows:
-            tk.Label(inner, text="(no models yet — press 🔍 Search drive)",
-                     bg=INPUT, fg=DIM,
-                     font=("Consolas", 9)).pack(anchor="w", padx=8, pady=4)
-            return
-        for label, value in rows:
+                name += f"  ({mb:,.0f} MB)"
+            except OSError:
+                pass
+            rows.append((f"Local  ·  Drive  ·  {name}", path, path == self._active_model))
+        if not rows and not self._loading_models:
+            tk.Label(inner, text="No models listed. Check the endpoint or search the drive.",
+                     bg=INPUT, fg=MUTED, font=(UI_FONT, 9)).pack(anchor="w", padx=8, pady=4)
+        for label, value, active in rows:
             row = tk.Frame(inner, bg=INPUT)
-            row.pack(fill="x", padx=8, pady=1)
-            tk.Label(row, text=label, bg=INPUT, fg=FG,
-                     font=("Consolas", 9), anchor="w").pack(side="left",
-                     fill="x", expand=True)
-            tk.Button(row, text="use", command=lambda v=value: self._use_model(v),
-                      bg=BLUE, fg="white", font=(FONT, 9),
-                      relief="flat", cursor="hand2").pack(side="right")
+            row.pack(fill="x", padx=8, pady=2)
+            if not active:
+                tk.Button(row, text="Use", command=lambda v=value: self._use_model(v),
+                          bg=BLUE, fg=ON_COLOR, font=(UI_FONT, 9),
+                          relief="flat", cursor="hand2").pack(side="right")
+            item = tk.Label(row, text=("✓  " if active else "") + label,
+                            bg=INPUT, fg=ACCENT if active else FG,
+                            font=(UI_FONT, 10), anchor="w", justify="left")
+            item.pack(side="left", fill="x", expand=True)
+            item.bind("<Configure>", _wrap_label)
 
     def _use_model(self, value: str) -> None:
         self._model_var.set(value)
+        if (value in self._server_models and
+                self._server_url.rstrip("/") != self._active_url.rstrip("/")):
+            self.post_status("Click Save to apply the new server and model.", "info")
+            return
         _save_config_key("model", value.strip())
+        self._show_active_model()
+        self._refresh_model_list_if_open()
         self.post_status(f"✅ model set to: {value} (saved — used on next task)")
 
     def _on_save_model(self) -> None:
         _save_config_key("model", self._model_var.get().strip())
+        _save_config_key("planner_model", self._planner_var.get().strip())
         _save_config_key("base_url", self._base_url_var.get().strip())
         _save_config_key("api_key", self._api_key_var.get().strip())
+        self._show_active_model()
+        if self._model_list_inner.winfo_manager():
+            self._load_models()
         self.post_status(f"💾 model settings saved: "
                          f"{self._model_var.get().strip()}")
 
@@ -644,6 +808,15 @@ class Launcher:
                          f"(takes effect on next task)")
 
     # ---- settings actions ----
+    def _on_inference_toggle(self) -> None:
+        mode = self._inference_var.get()
+        _save_config_key("inference", mode)
+        self._show_active_model()
+        self.post_status(
+            "🔌 model runs directly in-process — no LM Studio needed"
+            if mode == "direct" else
+            "🌐 model runs via HTTP server (LM Studio / other endpoint)")
+
     def _on_bargein_toggle(self) -> None:
         on = self._bargein_var.get()
         _save_config_key("barge_in", on)
@@ -676,7 +849,7 @@ class Launcher:
         if target == "app name, website or path":
             target = ""
         if not name or not target:
-            self.post_status("fill in both a name and a target")
+            self.post_status("Fill in both a name and a target", "error")
             return
         actions.add_learned_alias(name, target)
         self._teach_name.delete(0, "end")
@@ -700,18 +873,19 @@ class Launcher:
         if not learned:
             tk.Label(inner, text="(nothing taught yet — enable learn mode "
                                  "or add a name above)", bg=INPUT,
-                     fg=DIM, font=("Consolas", 9)).pack(anchor="w",
+                     fg=DIM, font=(UI_FONT, 9)).pack(anchor="w",
                                                              padx=8, pady=4)
             return
         for name, target in sorted(learned.items()):
             row = tk.Frame(inner, bg=INPUT)
             row.pack(fill="x", padx=8, pady=1)
-            tk.Label(row, text=f"{name} → {target}", bg=INPUT,
-                     fg=FG, font=("Consolas", 9),
-                     anchor="w").pack(side="left", fill="x", expand=True)
-            tk.Button(row, text="remove", command=lambda n=name: self._on_learn_remove(n),
-                      bg=RED, fg="white", font=(FONT, 9),
+            tk.Button(row, text="Remove", command=lambda n=name: self._on_learn_remove(n),
+                      bg=RED, fg=ON_COLOR, font=(UI_FONT, 9),
                       relief="flat", cursor="hand2").pack(side="right")
+            label = tk.Label(row, text=f"{name} → {target}", bg=INPUT,
+                             fg=FG, font=(UI_FONT, 9), justify="left", anchor="w")
+            label.pack(side="left", fill="x", expand=True)
+            label.bind("<Configure>", _wrap_label)
 
     # ---- big START/STOP toggle ----
     def _is_active(self) -> bool:
@@ -719,20 +893,22 @@ class Launcher:
             or self._agent_running
 
     def _update_main_btn(self) -> None:
-        if self._main_btn is None:
+        listening = bool(self._listener and self._listener.running)
+        state = (self._is_active(), listening, self._main_btn.winfo_ismapped())
+        if self._button_state == state:
             return
-        if self._is_active():
-            self._main_btn.config(text="■  STOP", bg=RED)
-            if self._pulse_job is None:
-                self._pulse_btn()  # start the gentle pulse while active
+        self._button_state = state
+        hint = "Task in progress" if state[0] else "Start listening for voice commands"
+        self._button_hint.configure(text="Listening for voice commands" if listening else hint,
+                                    fg=ACCENT if listening else MUTED)
+        self._main_btn.configure(text="■  STOP" if state[0] else "▶  START")
+        if self._pulse_job:
+            self._root.after_cancel(self._pulse_job)
+            self._pulse_job = None
+        if listening and state[2]:
+            self._pulse_btn()
         else:
-            self._main_btn.config(text="▶  START", bg=GREEN)
-            if self._pulse_job is not None:
-                try:
-                    self._root.after_cancel(self._pulse_job)
-                except Exception:  # noqa: BLE001
-                    pass
-                self._pulse_job = None
+            self._paint_button()
 
     def _on_main_toggle(self) -> None:
         """Big button: START begins continuous listening (speak to run tasks);
@@ -742,18 +918,22 @@ class Launcher:
             self.request_stop()
             if self._listener is not None and self._listener.running:
                 self._listener.stop()
+                if self._blob is not None:
+                    self._blob.set_state("idle")
             self._update_main_btn()
             self.post_status("stopped")
         else:
             if self._listener is None:
-                self._listener = voice.ContinuousListener(self._on_voice)
+                self._listener = voice.ContinuousListener(
+                    self._on_voice, self._on_partial,
+                    on_error=lambda msg: self.post_status(msg, "error"))
             try:
                 self._listener.start()
             except Exception as e:  # noqa: BLE001
                 self.post_status(f"voice input failed: {e}")
                 return
             self._update_main_btn()
-            self.post_status("🎧 listening — speak anytime; click the blob to restore")
+            self.post_status("Listening for voice commands", "listening")
             self._enter_blob_mode()
 
     # ---- minimize-to-blob ----
@@ -769,9 +949,9 @@ class Launcher:
         if self._blob is None:
             self._blob = blob.BlobOverlay(self._root, self._exit_blob_mode,
                                           launcher=self)
+        self._blob.set_state("listening" if self._listener and self._listener.running else "idle")
         self._blob.show()
         self._root.withdraw()
-        self.post_status("🎧 listening — click the blob to restore the window")
 
     def _exit_blob_mode(self) -> None:
         self._blob_mode = False
@@ -785,29 +965,46 @@ class Launcher:
     def _on_start(self) -> None:
         task = self._task.get("1.0", "end").strip()
         if not task:
-            self.post_status("enter a task first")
+            self.post_status("Enter a task first", "error")
             return
+        if self._agent_running:
+            self.post_status("Stop the current task before starting another.", "info")
+            return
+        self._voice_queue = queue.Queue()
         self.stop_event.clear()
-        self._agent_running = True
         args = self._build_args(task, self._dry.get(),
                                 mode=self._mode.get(),
                                 confirmations=self._confirm.get())
+        args.adaptive_wait = self._adaptive.get()
         args.speak = False  # GUI speaks outcomes via its own poller
         args.confirmer = self.confirm
         args.voice_queue = self._voice_queue  # mid-task voice instructions
+        if not args.dry_run and args.mode != "guide" and not self._blob_mode:
+            self._enter_blob_mode()
+        self._agent_running = True
+        self.post_status("Starting…")
         threading.Thread(target=self._agent_main, args=(args,),
                          daemon=True).start()
-        self.post_status("starting...")
+
+    def _on_partial(self, text: str):
+        if self._blob is not None:
+            self._blob.set_partial(text)
 
     def _on_voice(self, text: str) -> None:
-        """Called from the continuous-listener thread with each utterance."""
+        """No Tk calls from the audio thread. Only finals reach the agent."""
+        if re.fullmatch(r"(?:please )?(?:stop|cancel|abort)(?: (?:the )?task)?[.!?]*",
+                        text.strip(), re.I):
+            if self._agent_running:
+                self.request_stop()
+            else:
+                self.post_status("No task is running", "info")
+            return
+        if self._blob is not None:
+            self._blob.set_text(f"You: {text}")
         if self._agent_running:
-            self._voice_queue.put(text)  # mid-task guidance for the model
+            self._voice_queue.put(text)
         else:
-            # idle: a new utterance starts a new task automatically
-            self._task.delete("1.0", "end")
-            self._task.insert("1.0", text)
-            self._auto_start = True
+            self._utterances.put(text)
 
     def _agent_main(self, args) -> None:
         import agent
@@ -819,19 +1016,38 @@ class Launcher:
                              "(details in %APPDATA%/skydive-mini/crash.log)")
         finally:
             self._agent_running = False
-            self._update_main_btn()
 
     def _poll(self) -> None:
-        if self._auto_start:
-            self._auto_start = False
-            self._on_start()  # voice input finished -> run the task
+        try:
+            while True:
+                request, models = self._model_results.get_nowait()
+                if request == self._model_request:
+                    self._loading_models = False
+                    self._server_models = models
+                    self._planner_box.configure(values=models)
+                    self._refresh_model_list_if_open()
+        except queue.Empty:
+            pass
+        try:
+            while True:
+                utterance = self._utterances.get_nowait()
+                if not self._listener or not self._listener.running:
+                    continue
+                if self._agent_running:
+                    self._voice_queue.put(utterance)
+                else:
+                    self._task.delete("1.0", "end")
+                    self._task.insert("1.0", utterance)
+                    self._on_start()
+        except queue.Empty:
+            pass
         try:
             while True:
                 text, severity = self._status_q.get_nowait()
                 self._status.config(text=text[:200],
                                     fg=_status_color(text, severity))
                 if self._blob is not None:
-                    self._blob.set_text(text)
+                    self._blob.set_text(text, severity)
                 if severity == "done":
                     import voice
                     voice.play_sound("done")
@@ -859,6 +1075,9 @@ class Launcher:
         try:
             while True:
                 prompt, result, answered = self._confirm_q.get_nowait()
+                if answered.is_set() or self.stop_event.is_set():
+                    answered.set()
+                    continue
                 try:
                     import tkinter.messagebox as mb
                     result["ok"] = bool(mb.askyesno(
@@ -906,26 +1125,13 @@ def _is_speakable(text: str) -> bool:
 
 
 def _status_color(text: str, severity: str | None = None) -> str:
-    """Pick a status-bar text colour so the user can scan the log at a
-    glance. An explicit `severity` always wins; otherwise infer it from
-    the text (word-boundary match, not just prefix, so 'STOPPED by user'
-    and 'model error: ...' are caught reliably)."""
-    if severity == "error":
-        return RED_TEXT
-    if severity == "done":
-        return GREEN_TEXT
-    if severity == "voice":
-        return ACCENT
-    if severity == "info":
-        return AMBER_TEXT
+    if severity in STATUS_COLORS:
+        return STATUS_COLORS[severity]
     t = text.lower()
-    if re.search(r"\b(fail|error|crashed|stopped)\b", t):
-        return RED_TEXT
-    if t.startswith("done"):
-        return GREEN_TEXT
+    if re.search(r"\b(fail|failed|error|crashed|stopped)\b", t):
+        return STATUS_COLORS["error"]
+    if t.startswith(("done", "success")) or re.search(r"\b(saved|learned|found)\b", t):
+        return STATUS_COLORS["success"]
     if "listening" in t or t.startswith("you said"):
         return ACCENT
-    if t.startswith(("starting", "searching", "found", "learned",
-                     "saved", "model set")):
-        return AMBER_TEXT
-    return FG
+    return MUTED

@@ -10,7 +10,7 @@ a line is executed as soon as it arrives:
     point X Y ["label"] (Guide: show, never act)
     done "summary"      fail "reason"
 
-Coordinates are screenshot pixels. The parser is lenient with what models
+Coordinates are mapped to the captured screen by agent.py. The parser is lenient with what models
 actually write: bullets, numbering, backticks, code fences, commas between
 numbers, `click(10, 20)` and smart quotes are accepted. Prose lines that do
 not start with a verb are ignored (kept in `prose`).
@@ -165,11 +165,15 @@ def parse_line(line: str, index: int = 0) -> "Parsed | None":
     m = re.match(r"^([A-Za-z_]+)\s*(.*)$", s, re.S)
     if not m:
         return None
-    verb = m.group(1).lower()
-    verb = VERB_ALIASES.get(verb, verb)
+    original = m.group(1).lower()
+    verb = VERB_ALIASES.get(original, original)
     if verb not in VERBS:
         return None  # prose line: ignored, kept by the caller if it wants
     tail = m.group(2).strip()
+    if verb in {"click", "move", "double", "point", "scroll", "drag"}:
+        tail = re.sub(r"(?<=\d),\s*(?=-?\d)", " ", tail)
+    if original in ("rightclick", "right_click"):
+        tail += " right"
     tokens = tail.split()
 
     try:
@@ -191,6 +195,8 @@ def parse_line(line: str, index: int = 0) -> "Parsed | None":
                 toks = toks[1:]
             nums = _nums(toks, 4)
             if nums is None:
+                if toks:
+                    return Rejected(line, "scroll needs a direction or X Y DX DY", index)
                 # bare "scroll" with no coords: scroll at the pointer
                 dy = direction * 3 if direction else -3
                 return Command("scroll", {"x": None, "y": None, "dx": 0,
@@ -216,7 +222,7 @@ def parse_line(line: str, index: int = 0) -> "Parsed | None":
         if verb == "wait":
             if not tokens or not re.fullmatch(_NUM, tokens[0]):
                 return Rejected(line, "wait needs milliseconds", index)
-            ms = min(int(float(tokens[0])), MAX_WAIT_MS)
+            ms = max(0, min(int(float(tokens[0])), MAX_WAIT_MS))
             return Command("wait", {"ms": ms}, line, index)
         if verb == "open":
             name = _unquote(tail) if tail[:1] in ("\"", "'") else tail
