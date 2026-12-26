@@ -44,7 +44,7 @@ repeat until `done`, `fail`, you press **ESC twice**, or max steps.
 | `gui.py` | Double-click GUI: Agent tab (task box, one big START/STOP button, mode dropdown, safety-gate dialogs) + Settings tab (model picker, drive search, learn mode, taught-name manager) |
 | `blob.py` | Floating blob overlay: minimize the window and Skydive becomes an animated blob (idle / listening / speaking) with a live transcript box |
 | `voice.py` | Speech-to-text (mic → local Whisper, offline; Google optional) and text-to-speech (Windows SAPI) |
-| `wizard.py` | First-run setup wizard: language, Whisper size + mic test, voice output, model/inference, safety toggles |
+| `wizard.py` | First-run setup wizard: welcome → live system scan → recommended settings → validation → launch |
 | `config.json` | Default endpoint / model / limits / mode |
 | `learned_aliases.json` | Names you taught the app (created on first teach; next to the exe) |
 
@@ -56,11 +56,22 @@ pip install -r requirements.txt
 
 ### First-run setup wizard
 
-On the first launch (no `setup_done` key in `config.json`) a short dark-themed
-wizard walks you through: spoken **language**, **Whisper size** + mic test,
-**voice output** + test, **model / inference mode**, and **safety & behaviour
-toggles** (safety gate, learn mode, barge-in, adaptive waits, sounds). It
-writes the same `config.json` keys as the Settings tab, never clobbers
+On the first launch (no `setup_done` key in `config.json`) a real setup wizard
+greets you:
+
+1. **Welcome** — branding and a plain-language explanation of what happens next.
+2. **Detecting your system** — a live background scan of your machine:
+   microphone devices, installed TTS voices, GGUF models on disk, LM Studio
+   server reachability, internet, and RAM. Each check ticks ✓/✗ as it completes.
+3. **Your choices** — pre-filled from the scan (rows detection had an opinion
+   on get a ★ recommended badge): spoken language, Whisper size (sized to your
+   RAM), model / inference mode (direct if GGUF files were found, HTTP if a
+   server answered), and the safety & behaviour toggles.
+4. **Validate** — mic test, voice test and a one-question model ping, each with
+   a pass/fail indicator, in one place.
+5. **Ready** — a summary and a **Launch Skydive** button.
+
+It writes the same `config.json` keys as the Settings tab, never clobbers
 untouched settings, and can be re-run any time from **Settings → 🧙 Setup
 wizard…**.
 

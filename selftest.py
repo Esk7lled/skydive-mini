@@ -480,6 +480,56 @@ def test_setup_wizard():
     check.assertTrue(out["setup_done"])
     check.assertNotIn("whisper_model", cfg)        # original untouched
     check.assertNotIn("setup_done", cfg)
+    # --- detection -> recommendation mapping (pure) ---
+    # GGUF models on disk -> direct mode, vision model preferred
+    rec = wizard.recommend({}, {"gguf_models": ["qwen3-4b", "qwen3-vl-8b"],
+                                "ram_gb": 32})
+    check.assertEqual(rec["inference"], "direct")
+    check.assertEqual(rec["model"], "qwen3-vl-8b")   # VL preferred
+    check.assertEqual(rec["whisper_model"], "small")  # >=16 GB RAM
+    # no models but a reachable server -> HTTP mode
+    rec = wizard.recommend({}, {"gguf_models": [], "lmstudio": True,
+                                "ram_gb": 8})
+    check.assertEqual(rec["inference"], "http")
+    check.assertEqual(rec["whisper_model"], "base")   # >=8 GB RAM
+    # nothing detected -> safe defaults, never raises
+    rec = wizard.recommend({}, {})
+    check.assertEqual(rec["inference"], "http")
+    check.assertEqual(rec["whisper_model"], "tiny")   # low/unknown RAM
+    check.assertTrue(rec["confirmations"])
+    check.assertTrue(rec["learn_mode"])
+    # existing explicit config wins over recommendations
+    rec = wizard.recommend({"whisper_model": "medium",
+                            "inference": "http",
+                            "model": "my-model"},
+                           {"gguf_models": ["qwen3-vl-8b"], "ram_gb": 64})
+    check.assertEqual(rec["whisper_model"], "medium")
+    check.assertEqual(rec["model"], "my-model")
+    check.assertEqual(rec["inference"], "http")
+    # best_gguf_model edge cases
+    check.assertEqual(wizard.best_gguf_model([]), "")
+    check.assertEqual(wizard.best_gguf_model(["solo"]), "solo")
+    check.assertEqual(wizard.best_gguf_model(["llama-8b", "vl-2b"]), "vl-2b")
+    # detect_environment runs injected probes and guards failures
+    det = wizard.detect_environment(probes={
+        "mic": lambda: 2, "tts": lambda: 5,
+        "gguf": lambda: ["m1"], "lmstudio": lambda: True,
+        "internet": lambda: False})
+    check.assertEqual(det["mic"], 2)
+    check.assertEqual(det["tts_voices"], 5)
+    check.assertEqual(det["gguf_models"], ["m1"])
+    check.assertTrue(det["lmstudio"])
+    check.assertFalse(det["internet"])
+    # a raising probe becomes None, not a crash (all probes injected so the
+    # selftest never touches real hardware or the network)
+    def boom():
+        raise RuntimeError("no mic here")
+    quiet = {"mic": boom, "tts": lambda: 0, "gguf": lambda: [],
+             "lmstudio": lambda: False, "internet": lambda: False}
+    det = wizard.detect_environment(probes=quiet)
+    check.assertIsNone(det["mic"])
+    # RAM probe is safe headless
+    check.assertLessEqual(wizard.total_ram_gb(), 1024)
 
 
 def test_atomic_json_write():
@@ -597,7 +647,7 @@ def run_all() -> int:
         ("multi-part task note", test_multi_part_note),
         ("HTTP error detail", test_http_error_detail),
         ("atomic JSON persistence", test_atomic_json_write),
-        ("setup wizard config logic", test_setup_wizard),
+        ("setup wizard config + detection logic", test_setup_wizard),
         ("optional planning model", test_planning),
         ("stop during inference", test_cancellation),
         ("screen capture and cursor", test_capture_and_cursor),

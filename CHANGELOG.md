@@ -2,6 +2,23 @@
 
 All notable changes to Skydive-mini are documented here.
 
+## [Unreleased] — real setup wizard (2026-12-26)
+
+### Changed
+- **Setup wizard redesigned into a real wizard** — the previous version was
+  effectively a settings form. It is now a five-step guided flow: **Welcome**
+  (branding + feather icon) → **Detecting your system** (live background scan
+  of mic devices, TTS voices, GGUF models on disk, LM Studio reachability,
+  internet and RAM, each ticking ✓/✗ as it finishes) → **Your choices**
+  (pre-filled from the scan, ★ recommended badges on rows detection had an
+  opinion on; Whisper size scales with RAM; direct mode recommended when GGUF
+  files exist, HTTP when a server answers) → **Validate** (mic, TTS and a
+  one-question model ping in one place) → **Ready** (summary + Launch).
+  New pure, selftested helpers: `detect_environment` (injectable probes),
+  `recommend`, `best_gguf_model`, `total_ram_gb`.
+- The feather PNG is now bundled into the executable (`assets/`) so the
+  welcome screen shows the real icon artwork.
+
 ## [Unreleased] — reliability pass (2026-12-26)
 
 ### Added
