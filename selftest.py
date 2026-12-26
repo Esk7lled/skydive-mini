@@ -454,6 +454,34 @@ def test_capture_and_cursor():
     assert cursor._feedback(pointer, .5, "left").size == pointer.size
 
 
+def test_setup_wizard():
+    """The setup wizard's config logic must be importable headless and
+    merge selections without clobbering untouched settings."""
+    import wizard
+    from unittest import TestCase
+    check = TestCase()
+    check.assertTrue(wizard.needs_setup({}))
+    check.assertFalse(wizard.needs_setup({"setup_done": True}))
+    check.assertTrue(wizard.needs_setup({"setup_done": False}))
+    # language table sanity
+    check.assertEqual(wizard.LANGUAGES[0], ("Auto-detect", ""))
+    codes = [c for _n, c in wizard.LANGUAGES]
+    check.assertIn("en", codes)
+    check.assertIn("no", codes)
+    check.assertIn("base", [s for s, _h in wizard.WHISPER_SIZES])
+    # merge semantics: None skips, existing keys survive, setup_done set
+    cfg = {"model": "x", "language": "en", "keep": 1}
+    out = wizard.apply_selections(cfg, {"language": None,
+                                         "whisper_model": "small"})
+    check.assertEqual(out["language"], "en")       # None did not clobber
+    check.assertEqual(out["whisper_model"], "small")
+    check.assertEqual(out["keep"], 1)
+    check.assertEqual(out["model"], "x")
+    check.assertTrue(out["setup_done"])
+    check.assertNotIn("whisper_model", cfg)        # original untouched
+    check.assertNotIn("setup_done", cfg)
+
+
 def test_atomic_json_write():
     """Config/alias persistence must never leave a half-written file or a
     stray temp file behind."""
@@ -569,6 +597,7 @@ def run_all() -> int:
         ("multi-part task note", test_multi_part_note),
         ("HTTP error detail", test_http_error_detail),
         ("atomic JSON persistence", test_atomic_json_write),
+        ("setup wizard config logic", test_setup_wizard),
         ("optional planning model", test_planning),
         ("stop during inference", test_cancellation),
         ("screen capture and cursor", test_capture_and_cursor),

@@ -44,6 +44,7 @@ repeat until `done`, `fail`, you press **ESC twice**, or max steps.
 | `gui.py` | Double-click GUI: Agent tab (task box, one big START/STOP button, mode dropdown, safety-gate dialogs) + Settings tab (model picker, drive search, learn mode, taught-name manager) |
 | `blob.py` | Floating blob overlay: minimize the window and Skydive becomes an animated blob (idle / listening / speaking) with a live transcript box |
 | `voice.py` | Speech-to-text (mic → local Whisper, offline; Google optional) and text-to-speech (Windows SAPI) |
+| `wizard.py` | First-run setup wizard: language, Whisper size + mic test, voice output, model/inference, safety toggles |
 | `config.json` | Default endpoint / model / limits / mode |
 | `learned_aliases.json` | Names you taught the app (created on first teach; next to the exe) |
 
@@ -52,6 +53,16 @@ repeat until `done`, `fail`, you press **ESC twice**, or max steps.
 ```bash
 pip install -r requirements.txt
 ```
+
+### First-run setup wizard
+
+On the first launch (no `setup_done` key in `config.json`) a short dark-themed
+wizard walks you through: spoken **language**, **Whisper size** + mic test,
+**voice output** + test, **model / inference mode**, and **safety & behaviour
+toggles** (safety gate, learn mode, barge-in, adaptive waits, sounds). It
+writes the same `config.json` keys as the Settings tab, never clobbers
+untouched settings, and can be re-run any time from **Settings → 🧙 Setup
+wizard…**.
 
 Voice needs: `faster-whisper`, `sounddevice`, `numpy` (speech-to-text —
 local Whisper, fully offline after the first model download) and

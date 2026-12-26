@@ -4,6 +4,16 @@ All notable changes to Skydive-mini are documented here.
 
 ## [Unreleased] — reliability pass (2026-12-26)
 
+### Added
+- **First-run setup wizard** (`wizard.py`) — a 6-step dark-themed walkthrough
+  (language → speech input + mic test → voice output + test → model/inference
+  → safety & behaviour → summary). Shown automatically on first launch and
+  re-runnable from Settings → 🧙 Setup wizard… Writes the same config.json
+  keys as the Settings tab via the pure, selftested `apply_selections` merge.
+- **Persisted voice/safety toggles** — "Speak outcomes aloud" and "Ask before
+  risky actions" on the Agent tab now save to `config.json` (`speak_outcome`,
+  `confirmations`) instead of resetting every launch.
+
 ### Fixed
 - **Echo guard / TTS tail used the wall clock** — `voice.py` mixed
   `time.time()` with `time.monotonic()`; an NTP resync, DST change or manual

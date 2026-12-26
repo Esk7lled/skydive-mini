@@ -486,7 +486,7 @@ class ContinuousListener:
     def _decode(self, audio, final, stop):
         cfg = _config()
         engine = (cfg.get("stt") or "whisper").lower()
-        language = cfg.get("language")
+        language = cfg.get("language") or None  # "" = auto-detect
         if engine == "google" and final:
             text = _transcribe_google(audio, 16000, language or "en-US")
         elif engine == "whisper":

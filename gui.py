@@ -250,8 +250,44 @@ class Launcher:
         self._learn_var.set(bool(_read_config().get("learn_mode", False)))
         actions.set_learn_mode(self._learn_var.get())
 
+        # first run: offer the setup wizard once
+        root.after(400, self._maybe_wizard)
+
         root.after(100, self._poll)
         root.mainloop()
+
+    def _maybe_wizard(self) -> None:
+        """Open the setup wizard on first launch (no `setup_done` key)."""
+        try:
+            import wizard
+            if wizard.needs_setup(_read_config()):
+                wizard.run_wizard(self._root, on_done=self._refresh_settings)
+        except Exception:  # noqa: BLE001 - wizard is best-effort
+            pass
+
+    def _refresh_settings(self) -> None:
+        """Re-read config.json after the wizard saved, and update the
+        settings-tab widgets that mirror it."""
+        try:
+            cfg = _read_config()
+            self._whisper_var.set(str(cfg.get("whisper_model", "base")))
+            self._model_var.set(str(cfg.get("model", "")))
+            self._base_url_var.set(str(cfg.get("base_url", "")))
+            self._api_key_var.set(str(cfg.get("api_key", "")))
+            self._planner_var.set(str(cfg.get("planner_model") or ""))
+            self._inference_var.set(str(cfg.get("inference", "http")).lower())
+            self._bargein_var.set(bool(cfg.get("barge_in", True)))
+            self._sounds_var.set(bool(cfg.get("sounds")))
+            self._confirm.set(bool(cfg.get("confirmations", True)))
+            self._learn_var.set(bool(cfg.get("learn_mode")))
+            self._speak.set(bool(cfg.get("speak_outcome", True)))
+            self._mode.set(str(cfg.get("mode") or "background"))
+            self._adaptive.set(bool(cfg.get("adaptive_wait", True)))
+            import actions
+            actions.set_learn_mode(self._learn_var.get())
+            self._show_active_model()
+        except Exception:  # noqa: BLE001 - refresh is best-effort
+            pass
 
     def _register_hotkeys(self) -> None:
         """Register global hotkeys via the `keyboard` package (best-effort):
@@ -378,16 +414,19 @@ class Launcher:
         opts.pack(side="bottom", fill="x", padx=16, pady=(8, 12))
         opts.columnconfigure(0, weight=1)
         self._dry = tk.BooleanVar(value=False)
-        self._speak = tk.BooleanVar(value=True)
+        self._speak = tk.BooleanVar(
+            value=bool(_read_config().get("speak_outcome", True)))
         self._confirm = tk.BooleanVar(value=bool(_read_config().get("confirmations", True)))
-        for row, col, label, var in (
-                (0, 0, "Dry run (preview only)", self._dry),
-                (0, 1, "Speak outcomes aloud", self._speak),
-                (1, 0, "Ask before risky actions", self._confirm)):
+        for row, col, label, var, key in (
+                (0, 0, "Dry run (preview only)", self._dry, None),
+                (0, 1, "Speak outcomes aloud", self._speak, "speak_outcome"),
+                (1, 0, "Ask before risky actions", self._confirm, "confirmations")):
             tk.Checkbutton(opts, text=label, variable=var, bg=BG, fg=FG,
                            selectcolor=INPUT, activebackground=BG,
-                           activeforeground=ACCENT, font=(UI_FONT, 10)
-                           ).grid(row=row, column=col, sticky="w", pady=2)
+                           activeforeground=ACCENT, font=(UI_FONT, 10),
+                           command=(lambda k=key: _save_config_key(k, var.get()))
+                           if key else None).grid(row=row, column=col,
+                                                  sticky="w", pady=2)
         modes = tk.Frame(opts, bg=BG)
         modes.grid(row=1, column=1, sticky="w")
         tk.Label(modes, text="Mode", bg=BG, fg=MUTED,
@@ -648,6 +687,22 @@ class Launcher:
                         font=(UI_FONT, 9))
         path.pack(fill="x", pady=(6, 0))
         path.bind("<Configure>", _wrap_label)
+
+        wrow = tk.Frame(lcard, bg=SURFACE)
+        wrow.pack(anchor="w", pady=(8, 0))
+        tk.Button(wrow, text="🧙 Setup wizard…", command=self._open_wizard,
+                  bg=BLUE, fg=ON_COLOR, font=(UI_FONT, 9, "bold"),
+                  relief="flat", cursor="hand2").pack(side="left")
+        tk.Label(wrow, text="Re-run first-time setup (language, voice, model, safety)",
+                 bg=SURFACE, fg=MUTED, font=(UI_FONT, 9)).pack(side="left",
+                                                               padx=(8, 0))
+
+    def _open_wizard(self) -> None:
+        try:
+            import wizard
+            wizard.run_wizard(self._root, on_done=self._refresh_settings)
+        except Exception as exc:  # noqa: BLE001
+            self.post_status(f"Setup wizard failed: {exc}", "error")
 
     def _test_voice(self):
         try:
