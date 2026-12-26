@@ -1,0 +1,92 @@
+name: Windows release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: '1'
+      CMAKE_ARGS: '-DGGML_NATIVE=OFF -DGGML_AVX512=OFF'
+      CMAKE_BUILD_PARALLEL_LEVEL: '4'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.14'
+          architecture: x64
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements.txt pyinstaller==6.22.3
+      - name: Run application self-tests
+        run: python selftest.py
+      - name: Test settings, permissions, discovery and integrity failures
+        run: python -m unittest -v test_setup
+      - name: Freeze Windows app
+        run: python -m PyInstaller --noconfirm skydive-mini.spec
+      - name: Install pinned Inno Setup and compile installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Invoke-WebRequest https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe -OutFile inno.exe
+          if ((Get-FileHash inno.exe).Hash -ne '9C73C3BAE7ED48D44112A0F48E66742C00090BDB5BEF71D9D3C056C66E97B732') { throw 'Inno Setup checksum failed' }
+          $proc = Start-Process -FilePath .\inno.exe -ArgumentList '/VERYSILENT','/CURRENTUSER','/NORESTART','/SP-','/DIR=C:\Inno' -WindowStyle Hidden -PassThru -Wait
+          if ($proc.ExitCode) { throw 'Inno Setup installation failed' }
+          $v = python -c "import updates;print(updates.VERSION)"
+          & C:\Inno\ISCC.exe "/DAppVersion=$v" installer.iss
+      - name: Test installed app, reinstall and uninstall
+        run: python test_installer.py
+      - name: Generate portable package and build checksums
+        run: |
+          python release.py package
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-FileHash dist/Skydive-Mini-setup.exe,dist/*.zip | Format-List
+      - if: failure()
+        run: echo "::error::Windows build or tests failed. Release blocked. See the failing step above."
+
+  publish:
+    needs: windows
+    if: github.repository == 'Esk7lled/skydive-mini' && github.ref_type == 'tag' && github.actor == github.repository_owner
+    runs-on: windows-2025
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.14'
+      - run: python -m pip install cryptography==51.0.1 requests==2.34.2
+      - name: Verify the locally signed release for this tag and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:GITHUB_REF_NAME
+          $expected = python -c "import updates; print('v' + updates.VERSION)"
+          if ($tag -cne $expected) { throw "Expected tag $expected" }
+          $items = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" | ConvertFrom-Json
+          $id = ($items | Where-Object tag_name -CEQ $tag).id
+          if (!$id) { throw "Stage a signed draft for $tag using RELEASE.md first" }
+          $release = gh api "repos/$env:GITHUB_REPOSITORY/releases/$id" | ConvertFrom-Json
+          $names = python -c "import release;print('\n'.join(release.ASSETS))"
+          if (Compare-Object $names $release.assets.name -CaseSensitive) { throw 'Unexpected release assets' }
+          New-Item -Type Directory signed | Out-Null
+          foreach ($asset in $release.assets) {
+            gh api "repos/$env:GITHUB_REPOSITORY/releases/assets/$($asset.id)" -H 'Accept: application/octet-stream' > "signed/$($asset.name)"
+            if ($LASTEXITCODE) { throw 'Asset download failed' }
+          }
+          python release.py verify --dist signed --commit (git rev-parse HEAD)
+          if ($LASTEXITCODE) { throw 'Release signature, commit or checksum failed' }
+          if ($release.draft) {
+            gh api "repos/$env:GITHUB_REPOSITORY/releases/$id" --method PATCH -F draft=false -f make_latest=true --jq .html_url
+          }
