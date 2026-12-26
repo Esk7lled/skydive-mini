@@ -826,6 +826,17 @@ def _run_task(args, overlay, ctx):
                 max_image_width=args.max_image_width)
             if str(getattr(args, "inference", "http")).lower() == "direct":
                 planner.model = args.planner_model
+                # A planner that cannot be resolved in-process (e.g. a speech
+                # model name, or an unsupported architecture) must not kill
+                # every step: verify it resolves and disable it if not.
+                try:
+                    from localmodel import find_gguf
+                    if find_gguf(args.planner_model) is None:
+                        print(f"[!] Planner model {args.planner_model!r} has no "
+                              "GGUF on disk; running without planner.")
+                        planner = None
+                except Exception:  # noqa: BLE001
+                    planner = None
         print(f"[i] Using model: {args.model} via {client.base_url}")
 
     live = not (args.mock or ctx.dry_run or ctx.guide)
