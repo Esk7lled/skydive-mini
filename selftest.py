@@ -634,6 +634,35 @@ def test_direct_backend():
         assert found.suffix.lower() == ".gguf"
 
 
+def test_gguf_lookup():
+    """find_gguf must resolve plain names AND HuggingFace-style
+    "owner/name" references against a models directory."""
+    import localmodel
+    import os
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d) / ".lmstudio" / "models"
+        model_dir = root / "lmstudio-community" / "Qwen3-VL-8B-Instruct-GGUF"
+        model_dir.mkdir(parents=True)
+        main = model_dir / "Qwen3-VL-8B-Instruct-Q4_K_M.gguf"
+        main.write_bytes(b"fake")
+        (model_dir / "mmproj-Qwen3-VL-8B-Instruct-F16.gguf").write_bytes(b"fake")
+        old = os.environ.get("USERPROFILE")
+        os.environ["USERPROFILE"] = d
+        try:
+            assert localmodel.find_gguf("qwen3-vl-8b") == main
+            # HF-style owner/repo reference must resolve too
+            assert localmodel.find_gguf("qwen/qwen3-vl-8b") == main
+            # unknown names resolve to None, not a wrong file
+            assert localmodel.find_gguf("totally-unknown-model-xyz") is None
+        finally:
+            if old is None:
+                os.environ.pop("USERPROFILE", None)
+            else:
+                os.environ["USERPROFILE"] = old
+
+
 def run_all() -> int:
     print("Skydive-mini self-test (headless — no mic, no model)\n")
     for name, fn in [
@@ -657,6 +686,7 @@ def run_all() -> int:
         ("clipboard round-trip", test_clipboard),
         ("model JSON -> command line", test_json_actions),
         ("direct model backend", test_direct_backend),
+        ("GGUF name lookup (incl. owner/repo)", test_gguf_lookup),
         ("mock agent end-to-end (dry run)", test_mock_e2e),
     ]:
         _check(name, fn)

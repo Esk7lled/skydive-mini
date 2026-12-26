@@ -35,14 +35,26 @@ def find_gguf(name_or_path: str) -> Path | None:
     root = _lm_studio_models_dir()
     if not root.exists():
         return None
-    needle = "".join(c for c in name_or_path.lower() if c.isalnum())
-    if not needle:
+
+    def _norm(s: str) -> str:
+        return "".join(c for c in s.lower() if c.isalnum())
+
+    # HuggingFace-style "owner/repo" references (e.g. "qwen/qwen3-vl-8b")
+    # normalize to "qwenqwen3vl8b", which never matches a file path — also
+    # try the repo part alone as a fallback needle.
+    needles = [_norm(name_or_path)]
+    if "/" in name_or_path:
+        tail = _norm(name_or_path.rsplit("/", 1)[-1])
+        if tail and tail not in needles:
+            needles.append(tail)
+    needles = [n for n in needles if n]
+    if not needles:
         return None
     best: Path | None = None
     best_score = -1
     for f in root.rglob("*.gguf"):
         hay = "".join(c for c in str(f).lower() if c.isalnum())
-        if needle not in hay:
+        if not any(n in hay for n in needles):
             continue
         score = 0
         low = f.name.lower()
