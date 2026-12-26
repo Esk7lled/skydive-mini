@@ -124,7 +124,8 @@ def _save_config_key(key: str, value) -> None:
         cfg = json.loads(path.read_text(encoding="utf-8")) \
             if path.exists() else {}
         cfg[key] = value
-        path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        import actions
+        actions.atomic_write_json(path, cfg)
     except Exception:  # noqa: BLE001 - best-effort
         pass
 

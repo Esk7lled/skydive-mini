@@ -454,6 +454,26 @@ def test_capture_and_cursor():
     assert cursor._feedback(pointer, .5, "left").size == pointer.size
 
 
+def test_atomic_json_write():
+    """Config/alias persistence must never leave a half-written file or a
+    stray temp file behind."""
+    import actions
+    import json
+    import os
+    import tempfile
+    from unittest import TestCase
+    check = TestCase()
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "cfg.json")
+        actions.atomic_write_json(path, {"a": 1, "æ": "öland"})
+        check.assertEqual(json.loads(open(path, encoding="utf-8").read()),
+                          {"a": 1, "æ": "öland"})
+        actions.atomic_write_json(path, {"a": 2})
+        check.assertEqual(json.loads(open(path, encoding="utf-8").read()),
+                          {"a": 2})
+        check.assertEqual([f for f in os.listdir(d) if f != "cfg.json"], [])
+
+
 def test_http_error_detail():
     """A 4xx/5xx from the model server must carry the server's explanation,
     not a bare status line."""
@@ -548,6 +568,7 @@ def run_all() -> int:
         ("keyboard and input failures", test_controls),
         ("multi-part task note", test_multi_part_note),
         ("HTTP error detail", test_http_error_detail),
+        ("atomic JSON persistence", test_atomic_json_write),
         ("optional planning model", test_planning),
         ("stop during inference", test_cancellation),
         ("screen capture and cursor", test_capture_and_cursor),

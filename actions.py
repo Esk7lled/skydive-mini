@@ -570,11 +570,30 @@ def _load_learned() -> dict:
         return {}
 
 
+def atomic_write_json(path, obj) -> None:
+    """Write JSON atomically: temp file in the same directory, then
+    os.replace. Readers never see a half-written file, and a crash mid-write
+    cannot corrupt the config or the learned-alias database."""
+    import os
+    import tempfile
+    path = str(path)
+    folder = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".sdtmp-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:  # noqa: BLE001
+            pass
+        raise
+
+
 def _save_learned(learned: dict) -> None:
     try:
-        _learned_path().write_text(
-            json.dumps(learned, indent=2, ensure_ascii=False),
-            encoding="utf-8")
+        atomic_write_json(_learned_path(), learned)
     except Exception:  # noqa: BLE001 - best-effort
         pass
 
