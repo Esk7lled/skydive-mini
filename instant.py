@@ -83,9 +83,8 @@ def _pointer() -> "tuple[int, int]":
         return 0, 0
 
 
-def _scroll_lines(direction: int, notches: float, frame_h: int) -> int:
-    """Signed wheel clicks: positive = up. A page is PAGE_FRACTION of the
-    frame height in pixels; one notch is 3 lines."""
+def _scroll_lines(direction: int, notches: float) -> int:
+    """Signed wheel clicks: positive = up. One notch is 3 lines."""
     if notches <= 0:
         return 0
     return direction * int(round(notches * 3))
@@ -108,7 +107,7 @@ def match(text: str, *, last_scroll: "tuple[float, int] | None" = None,
             notches = min(int(m.group(2)), MAX_NOTCHES)
         else:
             notches = DEFAULT_NOTCHES
-        dy = _scroll_lines(direction, notches, frame_h)
+        dy = _scroll_lines(direction, notches)
         px, py = _pointer()
         return [f"scroll {px} {py} 0 {dy}"]
 
@@ -119,14 +118,13 @@ def match(text: str, *, last_scroll: "tuple[float, int] | None" = None,
             notches = 0.5 * frame_h * PAGE_FRACTION / NOTCH_PX / 3
         else:
             notches = 1.0
-        dy = _scroll_lines(direction, notches, frame_h)
+        dy = _scroll_lines(direction, notches)
         px, py = _pointer()
         return [f"scroll {px} {py} 0 {dy}"]
 
     if _PAGE_KEY.match(low):
         direction = -1 if "down" in low else 1
-        dy = _scroll_lines(direction, frame_h * PAGE_FRACTION / NOTCH_PX / 3,
-                           frame_h)
+        dy = _scroll_lines(direction, frame_h * PAGE_FRACTION / NOTCH_PX / 3)
         px, py = _pointer()
         return [f"scroll {px} {py} 0 {dy}"]
 

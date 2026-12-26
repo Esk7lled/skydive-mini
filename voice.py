@@ -32,7 +32,7 @@ _speaking_until = 0.0  # monotonic deadline for the post-TTS echo tail
 
 def is_speaking() -> bool:
     with _speaking_lock:
-        return _speaking_count > 0 or time.time() < _speaking_until
+        return _speaking_count > 0 or time.monotonic() < _speaking_until
 
 
 def _speaking_start() -> None:
@@ -45,7 +45,7 @@ def _speaking_end(tail: float = 0.75) -> None:
     global _speaking_count, _speaking_until
     with _speaking_lock:
         _speaking_count = max(0, _speaking_count - 1)
-        _speaking_until = max(_speaking_until, time.time() + tail)
+        _speaking_until = max(_speaking_until, time.monotonic() + tail)
 
 
 # ---------------- barge-in (user talks over the TTS) ----------------
@@ -81,7 +81,7 @@ def note_spoken(text: str) -> None:
     global _last_spoken_text, _last_spoken_time
     with _spoken_lock:
         _last_spoken_text = (text or "").lower().strip()
-        _last_spoken_time = time.time()
+        _last_spoken_time = time.monotonic()
 
 
 def is_echo_of_last_spoken(text: str, window: float = 3.0) -> bool:
@@ -91,7 +91,7 @@ def is_echo_of_last_spoken(text: str, window: float = 3.0) -> bool:
         return False
     with _spoken_lock:
         last, when = _last_spoken_text, _last_spoken_time
-    if not last or time.time() - when > window:
+    if not last or time.monotonic() - when > window:
         return False
     # either side containing the other means it's an echo fragment
     return t in last or last in t
@@ -121,7 +121,7 @@ def _watch_bargein(gen: int) -> None:
         block = np.frombuffer(indata, dtype=np.int16)
         rms = (float(np.sqrt(np.mean(block.astype(np.float32) ** 2)))
                if len(block) else 0.0)
-        now = time.time()
+        now = time.monotonic()
         if rms >= threshold:
             if state["voice_since"] is None:
                 state["voice_since"] = now
@@ -294,7 +294,7 @@ def _record(max_seconds: float, silence_after: float, rms_threshold: int,
         chunks.append(block.copy())
         rms = (float(np.sqrt(np.mean(block.astype(np.float32) ** 2)))
                if len(block) else 0.0)
-        now = time.time()
+        now = time.monotonic()
         if rms >= rms_threshold:
             last_voice[0] = now
         elif last_voice[0] is not None and now - last_voice[0] >= silence_after:
@@ -303,8 +303,8 @@ def _record(max_seconds: float, silence_after: float, rms_threshold: int,
     try:
         with sd.InputStream(samplerate=samplerate, channels=1,
                             dtype="int16", callback=callback):
-            start = time.time()
-            while not done.is_set() and time.time() - start < max_seconds:
+            start = time.monotonic()
+            while not done.is_set() and time.monotonic() - start < max_seconds:
                 time.sleep(0.05)
     except Exception as e:  # noqa: BLE001
         raise VoiceError(f"microphone error: {e}") from e

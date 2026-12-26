@@ -276,6 +276,15 @@ def test_voice_pipeline():
         listener._decode(speech, True, stop)
         listener._decode(speech, True, stop)
         check.assertEqual(finals, ["open notes"])
+    # Echo guard and speaking tail must ride the monotonic clock: a
+    # wall-clock jump (NTP resync, DST, manual change) must not disable
+    # them or wedge the mic shut.
+    import time as _t
+    voice.note_spoken("open youtube")
+    with patch.object(_t, "time", return_value=_t.time() + 10 ** 9):
+        check.assertTrue(voice.is_echo_of_last_spoken("open youtube"))
+        voice._speaking_end(0.0)
+        check.assertFalse(voice.is_speaking())
 
 
 def test_screen_mapping():
