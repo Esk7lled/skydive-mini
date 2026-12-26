@@ -10,6 +10,24 @@ import requests
 from PIL import Image
 
 
+def _raise_with_body(r):
+    """raise_for_status, but append the server's error body so the user
+    sees *why* a request was rejected (e.g. model has no vision support,
+    context overflow, bad model id) instead of a bare 400."""
+    try:
+        r.raise_for_status()
+    except requests.HTTPError:
+        detail = ""
+        try:
+            body = (r.text or "").strip()
+            if body:
+                detail = ": " + body[:300]
+        except Exception:  # noqa: BLE001
+            pass
+        raise requests.HTTPError(
+            f"{r.status_code} {r.reason}{detail}", response=r) from None
+
+
 class VisionClient:
     def __init__(self, base_url: str, model: str, api_key: str = "not-needed",
                  max_image_width: int = 1280, timeout: int = 300):
@@ -63,7 +81,7 @@ class VisionClient:
         r = requests.post(f"{self.base_url}/chat/completions",
                           headers=self._headers(), json=payload,
                           timeout=self.timeout)
-        r.raise_for_status()
+        _raise_with_body(r)
         reply = r.json()["choices"][0]["message"]["content"] or ""
         return reply.strip(), scale
 
@@ -78,10 +96,10 @@ class VisionClient:
                 response.close()
                 with requests.post(url, headers=self._headers(), json=payload,
                                    timeout=(5, self.timeout)) as fallback:
-                    fallback.raise_for_status()
+                    _raise_with_body(fallback)
                     yield fallback.json()["choices"][0]["message"]["content"] or "", scale
                 return
-            response.raise_for_status()
+            _raise_with_body(response)
             if "application/json" in response.headers.get("Content-Type", ""):
                 yield response.json()["choices"][0]["message"]["content"] or "", scale
                 return

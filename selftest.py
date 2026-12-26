@@ -454,6 +454,30 @@ def test_capture_and_cursor():
     assert cursor._feedback(pointer, .5, "left").size == pointer.size
 
 
+def test_http_error_detail():
+    """A 4xx/5xx from the model server must carry the server's explanation,
+    not a bare status line."""
+    import vision
+    import requests
+    from unittest import TestCase
+    from unittest.mock import Mock
+    check = TestCase()
+    bad = Mock()
+    bad.status_code = 400
+    bad.reason = "Bad Request"
+    bad.text = '{"error": "this model does not support images"}'
+    bad.raise_for_status.side_effect = requests.HTTPError("400")
+    try:
+        vision._raise_with_body(bad)
+        check.fail("expected HTTPError")
+    except requests.HTTPError as e:
+        check.assertIn("does not support images", str(e))
+    # A 200 must pass through untouched.
+    ok = Mock()
+    ok.raise_for_status.return_value = None
+    vision._raise_with_body(ok)
+
+
 def test_multi_part_note():
     """Tasks bundling several actions get a checklist reminder; single-part
     tasks do not."""
@@ -523,6 +547,7 @@ def run_all() -> int:
         ("action recovery", test_action_recovery),
         ("keyboard and input failures", test_controls),
         ("multi-part task note", test_multi_part_note),
+        ("HTTP error detail", test_http_error_detail),
         ("optional planning model", test_planning),
         ("stop during inference", test_cancellation),
         ("screen capture and cursor", test_capture_and_cursor),
