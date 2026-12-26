@@ -6,7 +6,11 @@ import queue
 import threading
 import time
 
-from theme import BG, ACCENT, FG, RED, FONT
+from theme import (BG, ACCENT, FG, RED, FONT, GREEN_TEXT, RED_TEXT,
+                   AMBER_TEXT)
+
+# Status-bar colours per severity (the GUI blob has its own palette).
+_SEV_COLORS = {"done": GREEN_TEXT, "error": RED_TEXT, "info": AMBER_TEXT}
 
 
 class Overlay:
@@ -27,7 +31,7 @@ class Overlay:
     def shutdown(self, delay_s: float = 1.5) -> None:
         """Ask the HUD to close itself shortly after the agent finishes
         (so the final status is visible for a moment)."""
-        self._close_at = time.time() + delay_s
+        self._close_at = time.monotonic() + delay_s
 
     # ---- runs on the main thread ----
     def run(self) -> None:
@@ -67,11 +71,12 @@ class Overlay:
     def _poll(self) -> None:
         try:
             while True:
-                text, _severity = self._status_q.get_nowait()
-                self._status.config(text=text[:160])
+                text, severity = self._status_q.get_nowait()
+                self._status.config(text=text[:160],
+                                    fg=_SEV_COLORS.get(severity, FG))
         except queue.Empty:
             pass
-        if self._close_at is not None and time.time() >= self._close_at:
+        if self._close_at is not None and time.monotonic() >= self._close_at:
             if self._root is not None:
                 self._root.destroy()  # ends mainloop -> process exits
             return
