@@ -1,0 +1,20 @@
+Skydive Mini | Terms and privacy
+
+The MIT license on the previous page governs this software, including the warranty disclaimer. Use Skydive Mini only on systems you have permission to control. Review actions before allowing them. A model can misread the screen, enter the wrong text, or act on misleading content. Press Esc twice to stop a task.
+
+During setup
+
+The microphone meter runs on the microphone page. The three-second playback test stays in memory. Device discovery checks local audio devices, hardware, model folders and local LM Studio and Ollama ports. Testing a model sends a synthetic blue tile and a short instruction to the selected provider. Cloud API calls may incur provider charges.
+
+During use
+
+The agent can see the active screen, including private information visible on it. Direct GGUF inference, Windows speech output and cached Whisper recognition run locally. With an API model, task text, screen images and recent action history go to the chosen endpoint. Google speech recognition sends audio to Google. A third-party provider's own terms and retention policies apply. Close private windows before starting. File-sharing prompts cover potentially sensitive input events and cannot detect every upload inside other applications.
+
+Storage and networking
+
+Installed settings and learned aliases are kept in the current user's LocalAppData folder under Skydive Mini\Settings. Portable copies keep them beside the executable. API keys use Windows Credential Manager. Diagnostic errors may be written under AppData\Roaming\skydive-mini. Downloaded models and settings are retained on upgrade and uninstall. You can remove them and the SkydiveMini/API entries in Credential Manager separately.
+
+Model downloads use Hugging Face. Whisper may download its model on first use. Signed update checks contact GitHub on startup when enabled. You can disable these checks in setup or Settings. Updates require your approval. No cloud model or third-party account is required for local use.
+
+Project and support
+https://github.com/Esk7lled/skydive-mini

@@ -67,7 +67,8 @@ class AgentCursor:
     def start(self):
         if self._failed or (self._thread and self._thread.is_alive()):
             return
-        folder = Path(sys.executable if getattr(sys, "frozen", False) else __file__).parent
+        import preferences
+        folder = preferences.directory()
         try:
             if not json.loads((folder / "config.json").read_text(encoding="utf-8")).get(
                     "agent_cursor", True):

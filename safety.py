@@ -118,3 +118,15 @@ def ask(confirmer, prompt: str) -> bool:
         return bool(confirmer(prompt))
     except Exception:  # noqa: BLE001 - a failed prompt means "no"
         return False
+
+def may_share_files(command):
+    """GUI clicks have no trusted semantic label. Treat activation as possible sharing."""
+    if command.verb in {"click", "double", "drag", "open", "hold"}:
+        return True
+    if command.verb == "press":
+        return bool(re.search(r"(^|\+)(enter|return|space|tab|insert|v|o|s|f10|apps)$",
+                              command.args.get("keys", "").replace(" ", "").lower()))
+    if command.verb == "type":
+        return bool(re.search(r"[\\/]|\.\w{1,8}\b|attach|upload|share|send|[\r\n]",
+                              command.args.get("text", ""), re.I))
+    return False

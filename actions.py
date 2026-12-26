@@ -40,7 +40,10 @@ class Context:
     """Everything the executor needs to know about the run."""
 
     def __init__(self, dry_run: bool = False, confirmations: bool = True,
-                 confirmer=None, guide: bool = False, native: bool | None = None):
+                 confirmer=None, guide: bool = False, native: bool | None = None,
+                 ask_commands=False, ask_files=False):
+        self.ask_commands = ask_commands
+        self.ask_files = ask_files
         self.dry_run = dry_run
         self.confirmations = confirmations
         self.confirmer = confirmer
@@ -94,9 +97,14 @@ def execute_command(cmd: Command, ctx: Context) -> str:
     verdict = safety.check_command(cmd, ctx.confirmations)
     if verdict.decision == "deny":
         return f"ERROR: refused by safety gate ({verdict.reason})"
-    if verdict.decision == "confirm":
+    reason = verdict.reason if verdict.decision == "confirm" else ""
+    if ctx.ask_files and safety.may_share_files(cmd):
+        reason = "This action could select, attach or share files."
+    elif ctx.ask_commands and verb != "wait" and not reason:
+        reason = "You requested approval before running commands."
+    if reason:
         prompt = (f"Skydive-mini wants to run:\n\n    {cmd.raw}\n\n"
-                  f"Reason: {verdict.reason}\n\nAllow? [y/N]")
+                  f"Reason: {reason}\n\nAllow? [y/N]")
         if not safety.ask(ctx.confirmer, prompt):
             return "ERROR: user refused the confirmation (counts as no)"
 
@@ -557,9 +565,8 @@ _teach_hook = None  # callable(name) -> target|None, installed by the GUI
 
 
 def _learned_path() -> Path:
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent / "learned_aliases.json"
-    return Path(__file__).parent / "learned_aliases.json"
+    import preferences
+    return preferences.directory() / "learned_aliases.json"
 
 
 def _load_learned() -> dict:

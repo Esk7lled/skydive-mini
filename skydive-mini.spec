@@ -3,7 +3,9 @@ import os
 from PyInstaller.utils.hooks import collect_all
 
 datas = [(os.path.abspath('skydive-swift.ico'), '.'),
-         (os.path.abspath('assets/skydive-swift.png'), 'assets')]
+         (os.path.abspath('assets/alpine.png'), 'assets'),
+         (os.path.abspath('assets/release.pub'), 'assets'),
+         (os.path.abspath('assets/flags'), 'assets/flags')]
 binaries = []
 hiddenimports = []
 tmp_ret = collect_all('speech_recognition')

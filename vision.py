@@ -10,7 +10,7 @@ import requests
 from PIL import Image
 
 
-def _raise_with_body(r):
+def _raise_with_body(r, secret=""):
     """raise_for_status, but append the server's error body so the user
     sees *why* a request was rejected (e.g. model has no vision support,
     context overflow, bad model id) instead of a bare 400."""
@@ -20,30 +20,41 @@ def _raise_with_body(r):
         detail = ""
         try:
             body = (r.text or "").strip()
+            if secret and secret != "not-needed":
+                body = ""  # A service could echo a secret in any form.
             if body:
                 detail = ": " + body[:300]
         except Exception:  # noqa: BLE001
             pass
         raise requests.HTTPError(
-            f"{r.status_code} {r.reason}{detail}", response=r) from None
+            f"{r.status_code} {r.reason if not secret else 'request failed'}{detail}", response=r) from None
 
 
 class VisionClient:
     def __init__(self, base_url: str, model: str, api_key: str = "not-needed",
-                 max_image_width: int = 1280, timeout: int = 300):
-        self.base_url = base_url.rstrip("/")
+                 max_image_width: int = 1280, timeout: int = 300, api_format="openai"):
+        from preferences import endpoint
+        self.base_url = endpoint(base_url)
+        self.anthropic = api_format == "anthropic"
+        self.url = self.base_url + ("/messages" if self.anthropic else "/chat/completions")
         self.model = model
-        self.api_key = api_key
+        if api_key and (not api_key.isascii() or not api_key.isprintable() or
+                        any(c.isspace() for c in api_key)):
+            raise ValueError("Invalid API key format.")
+        self.api_key = api_key or "not-needed"
         self.max_image_width = max_image_width
         self.timeout = timeout
 
     def list_models(self) -> list[str]:
         r = requests.get(f"{self.base_url}/models",
-                         headers=self._headers(), timeout=15)
-        r.raise_for_status()
+                         headers=self._headers(), allow_redirects=False, timeout=15)
+        _raise_with_body(r, self.api_key)
         return [m["id"] for m in r.json().get("data", [])]
 
     def _headers(self) -> dict:
+        if self.anthropic:
+            return {"x-api-key": self.api_key, "anthropic-version": "2023-06-01",
+                    "Content-Type": "application/json"}
         return {"Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json"}
 
@@ -74,34 +85,44 @@ class VisionClient:
         ]
         payload = {"model": self.model, "messages": messages,
                    "temperature": 0.2, "max_tokens": 1024}
+        if self.anthropic:
+            payload["system"] = system
+            payload["messages"] = messages[1:]
+            messages[1]["content"][1] = {"type": "image", "source": {
+                "type": "base64", "media_type": "image/png", "data": data_url.split(",", 1)[1]}}
         return payload, scale
+
+    def _reply(self, response):
+        _raise_with_body(response, self.api_key)
+        result = response.json()
+        if self.anthropic:
+            return "".join(block.get("text", "") for block in result["content"])
+        return result["choices"][0]["message"]["content"] or ""
 
     def chat_vision(self, system: str, user_text: str, img: Image.Image) -> tuple[str, float]:
         payload, scale = self._payload(system, user_text, img)
-        r = requests.post(f"{self.base_url}/chat/completions",
-                          headers=self._headers(), json=payload,
+        r = requests.post(self.url,
+                          headers=self._headers(), json=payload, allow_redirects=False,
                           timeout=self.timeout)
-        _raise_with_body(r)
-        reply = r.json()["choices"][0]["message"]["content"] or ""
+        reply = self._reply(r)
         return reply.strip(), scale
 
     def stream_vision(self, system, user_text, img):
         """Yield (text delta, scale). Never retry after receiving any output."""
         payload, scale = self._payload(system, user_text, img)
-        url = f"{self.base_url}/chat/completions"
+        url = self.url
         with requests.post(url, headers=self._headers(), json={**payload, "stream": True},
-                           stream=True, timeout=(5, self.timeout)) as response:
+                           stream=True, allow_redirects=False, timeout=(5, self.timeout)) as response:
             if response.status_code in (400, 415, 422, 501):
                 # Older compatible servers may reject the stream parameter.
                 response.close()
-                with requests.post(url, headers=self._headers(), json=payload,
+                with requests.post(url, headers=self._headers(), json=payload, allow_redirects=False,
                                    timeout=(5, self.timeout)) as fallback:
-                    _raise_with_body(fallback)
-                    yield fallback.json()["choices"][0]["message"]["content"] or "", scale
+                    yield self._reply(fallback), scale
                 return
-            _raise_with_body(response)
+            _raise_with_body(response, self.api_key)
             if "application/json" in response.headers.get("Content-Type", ""):
-                yield response.json()["choices"][0]["message"]["content"] or "", scale
+                yield self._reply(response), scale
                 return
             for raw in response.iter_lines(chunk_size=1):
                 if not raw or raw.startswith((b":", b"event:", b"id:", b"retry:")):
@@ -112,6 +133,15 @@ class VisionClient:
                 event = json.loads(data)
                 if "error" in event:
                     raise ValueError("model returned a stream error")
+                if self.anthropic:
+                    delta = event.get("delta", {})
+                    if delta.get("stop_reason") in ("max_tokens", "refusal"):
+                        raise ValueError("generation interrupted")
+                    if event.get("type") == "message_stop":
+                        return
+                    if delta.get("type") == "text_delta" and delta.get("text"):
+                        yield delta["text"], scale
+                    continue
                 if not event.get("choices"):
                     continue
                 choice = event["choices"][0]

@@ -59,3 +59,10 @@ This project is **not affiliated with, endorsed by, or connected to** OpenAI,
 ChatGPT, or Freefall. All product names, logos and brands are the property of
 their respective owners and are used here only to describe what this software
 is inspired by.
+
+## Setup and updates
+
+- The country flags come from [FlagCDN](https://flagcdn.com/) by Flagpedia. The alpine header was generated for this project.
+- cryptography is distributed under Apache 2.0 or BSD terms. pywin32 provides the Windows credential API.
+- Direct model loading uses llama-cpp-python and llama.cpp. Models are separate downloads from the lmstudio-community Qwen3-VL repositories on Hugging Face and remain subject to their respective model licenses.
+- The installer was compiled using [Inno Setup](https://jrsoftware.org/isinfo.php).

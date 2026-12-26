@@ -101,6 +101,26 @@ def _bargein_enabled() -> bool:
     return bool(_config().get("barge_in", True))
 
 
+def input_devices():
+    import sounddevice as sd
+    return {f"{d['name']}  ·  {sd.query_hostapis(d['hostapi'])['name']}  [#{i}]": i
+            for i, d in enumerate(sd.query_devices()) if d["max_input_channels"]}
+
+
+def input_device():
+    name = _config().get("microphone")
+    if not name:
+        return None
+    devices = input_devices()
+    if name in devices:
+        return devices[name]
+    # Device indexes can change after an unplug or reboot.
+    for label, i in devices.items():
+        if label.rsplit("  [#", 1)[0] == name.rsplit("  [#", 1)[0]:
+            return i
+    raise VoiceError("Selected microphone is unavailable. Choose another in Setup.")
+
+
 def _watch_bargein(gen: int) -> None:
     """Watch the mic WHILE the agent talks. If the user speaks over it
     (sustained energy above the barge-in threshold), bump the TTS
@@ -133,7 +153,7 @@ def _watch_bargein(gen: int) -> None:
             state["voice_since"] = None
 
     try:
-        with sd.InputStream(samplerate=16000, channels=1,
+        with sd.InputStream(device=input_device(), samplerate=16000, channels=1,
                             dtype="int16", callback=cb):
             # exit as soon as the TTS ends (normally or via barge-in)
             while is_speaking() and not state["fired"]:
@@ -162,32 +182,59 @@ def _split_sentences(text: str) -> list:
     return parts or [text]
 
 
-def _speak_blocking(text: str, rate: int, gen: int) -> None:
+_speech_lock = threading.Lock()
+
+
+def sapi_voices():
+    import pythoncom
+    import pyttsx3
+    pythoncom.CoInitialize()
+    try:
+        with _speech_lock:
+            engine = pyttsx3.init()
+            return [(v.id, v.name) for v in engine.getProperty("voices")]
+    finally:
+        pythoncom.CoUninitialize()
+
+
+def play_voice(text, cfg, gen=None):
+    """Synchronous playback. Let setup report device and engine errors."""
+    import pythoncom
+    import pyttsx3
+    pythoncom.CoInitialize()
     _speaking_start()
     try:
-        import ctypes
-        import pyttsx3
-        ctypes.windll.ole32.CoInitialize(None)  # COM for this thread
-        try:
+        with _speech_lock:
             engine = pyttsx3.init()
-            engine.setProperty("rate", rate)
-            # start the barge-in watchdog for as long as we talk
-            threading.Thread(target=_watch_bargein, args=(gen,),
-                             daemon=True).start()
-            for sentence in _split_sentences(text):
-                if current_generation() != gen:
-                    break  # user barged in — stop talking
-                engine.say(sentence)
-                engine.runAndWait()
-            engine.stop()
-        finally:
-            ctypes.windll.ole32.CoUninitialize()
-    except Exception:  # noqa: BLE001 - voice is best-effort
-        pass
+            errors = []
+            token = engine.connect("error", lambda name, exception: errors.append(exception))
+            try:
+                if cfg.get("voice_id"):
+                    engine.setProperty("voice", cfg["voice_id"])
+                engine.setProperty("rate", int(cfg.get("voice_speed", 190)))
+                engine.setProperty("volume", int(cfg.get("voice_volume", 100)) / 100)
+                if gen is not None:
+                    threading.Thread(target=_watch_bargein, args=(gen,), daemon=True).start()
+                for sentence in _split_sentences(text):
+                    if gen is not None and current_generation() != gen:
+                        break
+                    engine.say(sentence)
+                    engine.runAndWait()
+                    if errors:
+                        raise VoiceError("Voice playback failed.") from errors[0]
+            finally:
+                engine.disconnect(token)
+                engine.stop()
     finally:
-        # keep the "speaking" flag up briefly after TTS ends so the
-        # continuous listener ignores the echo of what we just said
         _speaking_end()
+        pythoncom.CoUninitialize()
+
+
+def _speak_blocking(text: str, rate: int, gen: int) -> None:
+    try:
+        play_voice(text, {"voice_speed": rate, **_config()}, gen)
+    except Exception:
+        pass  # Outcome audio is optional during a task.
 
 
 # ---------------- optional UI sounds ----------------
@@ -239,10 +286,8 @@ _cfg_mtime: float = -1.0
 def _config() -> dict:
     global _cfg_cache, _cfg_mtime
     try:
-        if getattr(sys, "frozen", False):
-            path = Path(sys.executable).parent / "config.json"
-        else:
-            path = Path(__file__).parent / "config.json"
+        from preferences import config_path
+        path = config_path()
         mtime = path.stat().st_mtime if path.exists() else -1.0
         if mtime != _cfg_mtime:
             _cfg_cache = (json.loads(path.read_text(encoding="utf-8"))
@@ -301,7 +346,7 @@ def _record(max_seconds: float, silence_after: float, rms_threshold: int,
             done.set()
 
     try:
-        with sd.InputStream(samplerate=samplerate, channels=1,
+        with sd.InputStream(device=input_device(), samplerate=samplerate, channels=1,
                             dtype="int16", callback=callback):
             start = time.monotonic()
             while not done.is_set() and time.monotonic() - start < max_seconds:
@@ -453,7 +498,7 @@ class ContinuousListener:
             except queue.Full:
                 overflow.set()
 
-        with sd.InputStream(samplerate=16000, channels=1, dtype="int16",
+        with sd.InputStream(device=input_device(), samplerate=16000, channels=1, dtype="int16",
                             blocksize=320, callback=record) as stream:
             while not stop.is_set() and not overflow.is_set():
                 try:

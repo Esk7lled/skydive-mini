@@ -44,7 +44,7 @@ repeat until `done`, `fail`, you press **ESC twice**, or max steps.
 | `gui.py` | Double-click GUI: Agent tab (task box, one big START/STOP button, mode dropdown, safety-gate dialogs) + Settings tab (model picker, drive search, learn mode, taught-name manager) |
 | `blob.py` | Floating blob overlay: minimize the window and Skydive becomes an animated blob (idle / listening / speaking) with a live transcript box |
 | `voice.py` | Speech-to-text (mic → local Whisper, offline; Google optional) and text-to-speech (Windows SAPI) |
-| `wizard.py` | First-run setup wizard: welcome → live system scan → recommended settings → validation → launch |
+| `wizard.py`, `setup_ui.py`, `setup_text.py` | Six-step configuration for the installer and Settings |
 | `config.json` | Default endpoint / model / limits / mode |
 | `learned_aliases.json` | Names you taught the app (created on first teach; next to the exe) |
 
@@ -54,26 +54,15 @@ repeat until `done`, `fail`, you press **ESC twice**, or max steps.
 pip install -r requirements.txt
 ```
 
-### First-run setup wizard
+### Install or run setup
 
-On the first launch (no `setup_done` key in `config.json`) a real setup wizard
-greets you:
+Download [the Windows installer](https://github.com/Esk7lled/skydive-mini/releases/latest/download/Skydive-Mini-setup.exe) or the portable ZIP from [Releases](https://github.com/Esk7lled/skydive-mini/releases). The installer includes the Python runtime. Source builds require Python dependencies and a C++ compiler for llama.cpp.
 
-1. **Welcome** — branding and a plain-language explanation of what happens next.
-2. **Detecting your system** — a live background scan of your machine:
-   microphone devices, installed TTS voices, GGUF models on disk, LM Studio
-   server reachability, internet, and RAM. Each check ticks ✓/✗ as it completes.
-3. **Your choices** — pre-filled from the scan (rows detection had an opinion
-   on get a ★ recommended badge): spoken language, Whisper size (sized to your
-   RAM), model / inference mode (direct if GGUF files were found, HTTP if a
-   server answered), and the safety & behaviour toggles.
-4. **Validate** — mic test, voice test and a one-question model ping, each with
-   a pass/fail indicator, in one place.
-5. **Ready** — a summary and a **Launch Skydive** button.
+The wizard opens after installation or on first launch. Reopen it from Settings or run `skydive-mini.exe --setup`. Choose a language, check the live mic meter and playback, preview SAPI voices, and select a vision model. The scanner checks common local folders, Hugging Face caches, LM Studio and Ollama. A raw SafeTensors file requires a compatible server. The catalog downloads version-pinned Qwen3-VL model and projector pairs with SHA-256 checks. Retry a cancelled download to resume where supported.
 
-It writes the same `config.json` keys as the Settings tab, never clobbers
-untouched settings, and can be re-run any time from **Settings → 🧙 Setup
-wizard…**.
+The last page controls prompts for commands and possible file sharing. A click in another program has no reliable upload label, so stricter protection can prompt on ordinary clicks too. See [privacy](PRIVACY.txt) and [build and signing instructions](RELEASE.md).
+
+Installed settings and aliases live in `%LOCALAPPDATA%\Skydive Mini\Settings`. The source and portable versions use their own folder. Keep personal settings out of commits. Keys belong in Windows Credential Manager and are scoped to the API base URL. The app migrates legacy keys from JSON on read.
 
 Voice needs: `faster-whisper`, `sounddevice`, `numpy` (speech-to-text —
 local Whisper, fully offline after the first model download) and
@@ -85,7 +74,7 @@ Point it at any OpenAI-compatible server with a **vision-capable** model:
 
 - **LM Studio (local):** `lms server start`, then use
   `http://localhost:1234/v1` (default in `config.json`).
-- **OpenAI:** `--base-url https://api.openai.com/v1 --model gpt-4o --api-key sk-...`
+- **OpenAI or Anthropic** — use Online services in setup, supply a provider API key and choose a vision model.
 
 ### Choosing the model
 
@@ -251,7 +240,10 @@ doubles as a CI check.
 | `base_url` | `http://localhost:1234/v1` | Any OpenAI-compatible endpoint |
 | `model` | `qwen/qwen3-vl-2b` | Model id; `""` = auto-pick |
 | `coordinate_mode` | `auto` | Force the coordinate system: `auto` (name heuristic), `normalized` (model emits 0–1000), or `pixels` (model emits real pixels). Set this if clicks land in the wrong place with a model whose coordinate space differs from its name |
-| `api_key` | `""` | Required for cloud providers |
+| `api_format` | `openai` | OpenAI-compatible or `anthropic` Messages format |
+| `auto_update` | `true` | Check GitHub for signed releases at startup |
+| `ask_commands`, `ask_files` | enabled in setup | Ask about commands and potential file sharing |
+| `voice_speed`, `voice_volume` | 190, 100 | Speech rate and volume percentage |
 | `max_image_width` | `1280` | Screenshots are downscaled to this width |
 | `max_steps` | `60` | Agent loop cap per task |
 | `action_delay` | `0.35` | Base pause between actions (adaptive: skipped when the screen changed or the model was slow) |

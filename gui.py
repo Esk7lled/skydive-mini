@@ -10,6 +10,8 @@ Two tabs:
 """
 
 import queue
+import preferences
+import updates
 import re
 import threading
 import time
@@ -92,12 +94,7 @@ def _set_dpi_aware() -> None:
         pass
 
 
-def _config_path():
-    import sys
-    from pathlib import Path
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent / "config.json"
-    return Path(__file__).parent / "config.json"
+_config_path = preferences.config_path
 
 
 def _icon_path():
@@ -110,24 +107,14 @@ def _icon_path():
 
 
 def _read_config() -> dict:
-    import json
     try:
-        return json.loads(_config_path().read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001 - best-effort
+        return preferences.read()
+    except (ValueError, OSError):
         return {}
 
 
 def _save_config_key(key: str, value) -> None:
-    import json
-    try:
-        path = _config_path()
-        cfg = json.loads(path.read_text(encoding="utf-8")) \
-            if path.exists() else {}
-        cfg[key] = value
-        import actions
-        actions.atomic_write_json(path, cfg)
-    except Exception:  # noqa: BLE001 - best-effort
-        pass
+    preferences.save({key: value})
 
 
 class Launcher:
@@ -201,6 +188,7 @@ class Launcher:
         _set_dpi_aware()
         root = tk.Tk()
         self._root = root
+        self.updater = updates.UpdateUI(self)
         root.title("Skydive-mini")
         _style(root)
         scale = root.winfo_fpixels("1i") / 96
@@ -262,8 +250,10 @@ class Launcher:
             import wizard
             if wizard.needs_setup(_read_config()):
                 wizard.run_wizard(self._root, on_done=self._refresh_settings)
-        except Exception:  # noqa: BLE001 - wizard is best-effort
-            pass
+            elif _read_config().get("auto_update", True):
+                self.updater.start()
+        except Exception as exc:
+            self.post_status(f"Setup failed ({type(exc).__name__}). Open Settings to retry.", "error")
 
     def _refresh_settings(self) -> None:
         """Re-read config.json after the wizard saved, and update the
@@ -273,7 +263,8 @@ class Launcher:
             self._whisper_var.set(str(cfg.get("whisper_model", "base")))
             self._model_var.set(str(cfg.get("model", "")))
             self._base_url_var.set(str(cfg.get("base_url", "")))
-            self._api_key_var.set(str(cfg.get("api_key", "")))
+            self._api_key_var.set(preferences.key_for(self._base_url_var.get()))
+            self._update_var.set(cfg.get("auto_update", True))
             self._planner_var.set(str(cfg.get("planner_model") or ""))
             self._inference_var.set(str(cfg.get("inference", "http")).lower())
             self._bargein_var.set(bool(cfg.get("barge_in", True)))
@@ -424,7 +415,7 @@ class Launcher:
             tk.Checkbutton(opts, text=label, variable=var, bg=BG, fg=FG,
                            selectcolor=INPUT, activebackground=BG,
                            activeforeground=ACCENT, font=(UI_FONT, 10),
-                           command=(lambda k=key: _save_config_key(k, var.get()))
+                           command=(lambda k=key, v=var: _save_config_key(k, v.get()))
                            if key else None).grid(row=row, column=col,
                                                   sticky="w", pady=2)
         modes = tk.Frame(opts, bg=BG)
@@ -562,7 +553,12 @@ class Launcher:
                  highlightcolor=ACCENT).pack(side="left", fill="x", expand=True, padx=(6, 8))
         tk.Label(erow, text="API key:", bg=SURFACE, fg=MUTED,
                  font=(UI_FONT, 9)).pack(side="left")
-        self._api_key_var = tk.StringVar(value=_read_config().get("api_key", ""))
+        try:
+            key = preferences.key_for(self._base_url_var.get())
+        except (ValueError, RuntimeError):
+            key = ""
+        self._api_key_var = tk.StringVar(value=key)
+        self._base_url_var.trace_add("write", lambda *_: self._api_key_var.set(""))
         tk.Entry(erow, textvariable=self._api_key_var, width=12, bg=INPUT,
                  fg=FG, insertbackground=FG, show="*",
                  font=(UI_FONT, 9), relief="flat",
@@ -630,6 +626,7 @@ class Launcher:
 
         safety = self._card(parent, "Safety")
         tk.Checkbutton(safety, text="Ask before risky actions", variable=self._confirm,
+                       command=lambda: _save_config_key("confirmations", self._confirm.get()),
                        bg=SURFACE, fg=FG, selectcolor=INPUT, activebackground=SURFACE,
                        activeforeground=ACCENT, font=(UI_FONT, 10)).pack(anchor="w")
         tk.Label(safety, text="Press Esc twice during a task to stop it.",
@@ -696,6 +693,15 @@ class Launcher:
         tk.Label(wrow, text="Re-run first-time setup (language, voice, model, safety)",
                  bg=SURFACE, fg=MUTED, font=(UI_FONT, 9)).pack(side="left",
                                                                padx=(8, 0))
+
+        update_card = self._card(parent, "Updates   ·   " + updates.VERSION)
+        self._update_var = tk.BooleanVar(value=_read_config().get("auto_update", True))
+        tk.Checkbutton(update_card, text="Check GitHub on startup", bg=SURFACE, fg=FG,
+                       selectcolor=INPUT, variable=self._update_var,
+                       command=lambda: _save_config_key("auto_update", self._update_var.get())
+                       ).pack(side="left")
+        tk.Button(update_card, text="Check now", command=lambda: self.updater.start(True),
+                  bg=BLUE, fg=ON_COLOR, relief="flat", cursor="hand2").pack(side="right")
 
     def _open_wizard(self) -> None:
         try:
@@ -786,7 +792,8 @@ class Launcher:
                     models = LocalModelClient("").list_models()
                 else:
                     from vision import VisionClient
-                    models = VisionClient(url, "", key).list_models()
+                    models = VisionClient(url, "", key, api_format=_read_config().get(
+                        "api_format", "openai")).list_models()
             except Exception:
                 models = []
             self._model_results.put((request, models))
@@ -841,16 +848,26 @@ class Launcher:
                 self._server_url.rstrip("/") != self._active_url.rstrip("/")):
             self.post_status("Click Save to apply the new server and model.", "info")
             return
-        _save_config_key("model", value.strip())
+        preferences.save({"model": value.strip(), "gguf": ""})
         self._show_active_model()
         self._refresh_model_list_if_open()
         self.post_status(f"✅ model set to: {value} (saved — used on next task)")
 
     def _on_save_model(self) -> None:
-        _save_config_key("model", self._model_var.get().strip())
-        _save_config_key("planner_model", self._planner_var.get().strip())
-        _save_config_key("base_url", self._base_url_var.get().strip())
-        _save_config_key("api_key", self._api_key_var.get().strip())
+        try:
+            model = self._model_var.get().strip()
+            url = self._base_url_var.get().strip()
+            cfg = _read_config()
+            values = {"model": model, "planner_model": self._planner_var.get().strip(),
+                      "base_url": url, "api_key": self._api_key_var.get().strip()}
+            if model != cfg.get("model"):
+                values["gguf"] = ""
+            if url != cfg.get("base_url"):
+                values["api_format"] = "anthropic" if url.startswith("https://api.anthropic.com/") else "openai"
+            preferences.save(values)
+        except Exception:
+            self.post_status("Could not save. Check the URL and Windows Credential Manager.", "error")
+            return
         self._show_active_model()
         if self._model_list_inner.winfo_manager():
             self._load_models()

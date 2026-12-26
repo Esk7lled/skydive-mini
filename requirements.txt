@@ -9,4 +9,5 @@ sounddevice
 numpy
 faster-whisper
 pywin32; sys_platform == "win32"
-llama-cpp-python  # direct in-process model execution ("inference": "direct")
+llama-cpp-python==0.3.38  # direct in-process model execution ("inference": "direct")
+cryptography>=45

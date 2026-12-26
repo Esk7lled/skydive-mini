@@ -2,7 +2,12 @@
 
 All notable changes to Skydive-mini are documented here.
 
-## [Unreleased] — real setup wizard (2026-12-26)
+## [0.1.0] — Windows setup and signed updates
+
+- Six-screen setup with local language flags, microphone playback, voice controls, hardware-aware model discovery, verified downloads, provider settings and confirmation controls.
+- Per-user Windows installer and portable archive, credential migration, signed update checks and a Windows release workflow.
+
+### Earlier development — first setup wizard
 
 ### Changed
 - **Setup wizard redesigned into a real wizard** — the previous version was
@@ -19,7 +24,7 @@ All notable changes to Skydive-mini are documented here.
 - The feather PNG is now bundled into the executable (`assets/`) so the
   welcome screen shows the real icon artwork.
 
-## [Unreleased] — reliability pass (2026-12-26)
+### Earlier development — reliability pass (2026-12-26)
 
 ### Added
 - **First-run setup wizard** (`wizard.py`) — a 6-step dark-themed walkthrough
@@ -56,7 +61,7 @@ All notable changes to Skydive-mini are documented here.
 - selftest: 17 → 20 checks (monotonic-clock regression, multi-part note,
   HTTP error detail, atomic JSON persistence).
 
-## [Unreleased] — voice feel, testing & robustness pass
+### Earlier development — voice feel, testing & robustness pass
 
 ### Added
 - **Direct in-process model execution** — `"inference": "direct"` (or the
@@ -102,7 +107,7 @@ All notable changes to Skydive-mini are documented here.
   (`wininput.force_foreground` / `activate_app_window`). Verified: Paint now
   comes to the front and clicks/drag land on it.
 
-## [Unreleased] — performance & polish pass
+### Earlier development — performance & polish pass
 
 ### Added
 - **DPI awareness** — the launcher is now per-monitor DPI aware, so the UI

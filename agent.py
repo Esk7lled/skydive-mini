@@ -73,7 +73,10 @@ def make_client(args):
             max_image_width=args.max_image_width,
             main_gpu=getattr(args, "main_gpu", None) or None,
         )
-    return VisionClient(args.base_url, args.model or "", args.api_key,
+    import preferences
+    return VisionClient(args.base_url, args.model or "",
+                        args.api_key or preferences.key_for(args.base_url),
+                        api_format=getattr(args, "api_format", "openai"),
                         max_image_width=args.max_image_width)
 
 pyautogui.FAILSAFE = True
@@ -390,16 +393,13 @@ def log_crash(exc: BaseException, context: str = "") -> None:
 
 
 def default_config_path() -> Path:
-    """Where to look for config.json: next to the exe/script, else cwd."""
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent / "config.json"
-    return Path(__file__).parent / "config.json"
+    import preferences
+    return preferences.config_path()
 
 
 def load_config(path: Path) -> dict:
-    if path.exists():
-        return json.loads(path.read_text(encoding="utf-8"))
-    return {}
+    import preferences
+    return preferences.read(path)
 
 
 # Models that are obviously not vision LLMs (audio, image-gen, embeddings)
@@ -764,7 +764,9 @@ def run_agent(args, overlay) -> None:
     confirmer = getattr(args, "confirmer", None) or cli_confirmer
     ctx = actions.Context(dry_run=args.dry_run,
                           confirmations=getattr(args, "confirmations", True),
-                          confirmer=confirmer, guide=(mode == "guide"))
+                          confirmer=confirmer, guide=(mode == "guide"),
+                          ask_commands=getattr(args, "ask_commands", False),
+                          ask_files=getattr(args, "ask_files", False))
     actions.set_context(ctx)
 
     # Skydive's own on-screen cursor: shows where the agent moves/clicks
@@ -838,11 +840,12 @@ def _run_task(args, overlay, ctx):
         args.model = resolve_model(client, args.model)
         normalized = _normalized_coordinates(args.model)
         if getattr(args, "planner_model", None):
-            planner = make_client(args) if str(getattr(args, "inference", "http")).lower() == "direct" else VisionClient(
-                args.base_url, args.planner_model, args.api_key,
-                max_image_width=args.max_image_width)
+            from copy import copy
+            planner_args = copy(args)
+            planner_args.model = args.planner_model
+            planner_args.gguf = None
+            planner = make_client(planner_args)
             if str(getattr(args, "inference", "http")).lower() == "direct":
-                planner.model = args.planner_model
                 # A planner that cannot be resolved in-process (e.g. a speech
                 # model name, or an unsupported architecture) must not kill
                 # every step: verify it resolves and disable it if not.
@@ -1072,18 +1075,18 @@ def _run_task(args, overlay, ctx):
 
 def make_args(task: str, dry_run: bool = False, mock: bool = False,
               headless: bool = False, mode: str | None = None,
-              confirmations: bool | None = None) -> argparse.Namespace:
+              confirmations: bool | None = None, config=None) -> argparse.Namespace:
     """Build an args namespace with config.json defaults applied."""
     args = argparse.Namespace(
         task=task, dry_run=dry_run, mock=mock, headless=headless,
         speak=False, mode="background", confirmations=True,
-        confirmer=None, config=str(default_config_path()), base_url=None,
+        confirmer=None, config=str(config or default_config_path()), base_url=None,
         model=None, api_key=None, max_steps=None, action_delay=None, adaptive_wait=True,
         history_size=None, max_image_width=None, voice_queue=None, planner_model=None,
         coordinate_mode=None, fps=None, inference=None, gguf=None,
         n_gpu_layers=None, n_ctx=None, main_gpu=None)
     cfg = load_config(Path(args.config))
-    for name in ("base_url", "model", "api_key", "max_image_width",
+    for name in ("base_url", "model", "api_format", "ask_files", "ask_commands", "max_image_width",
                  "max_steps", "action_delay", "history_size", "mode",
                  "confirmations", "adaptive_wait", "planner_model",
                  "coordinate_mode", "fps", "inference", "gguf",
@@ -1112,6 +1115,11 @@ def gui_mode() -> None:
 
 
 def main() -> None:
+    if sys.argv[1:] == ["--setup"]:
+        import wizard
+        if wizard.standalone():
+            gui_mode()
+        return
     if len(sys.argv) == 1:
         gui_mode()  # double-click / no args -> GUI window
         return
@@ -1194,7 +1202,7 @@ def main() -> None:
                  "(or use --voice, or run with no arguments for GUI mode)")
 
     args = make_args(cli.task, dry_run=cli.dry_run, mock=cli.mock,
-                     headless=cli.headless)
+                     headless=cli.headless, config=cli.config)
     args.speak = cli.speak
     if cli.mode:
         args.mode = cli.mode
@@ -1208,6 +1216,8 @@ def main() -> None:
         if val is not None:
             setattr(args, name, val)
 
+    if cli.model and not cli.gguf:
+        args.gguf = None
     overlay = Overlay()
     if args.headless:
         run_agent(args, overlay)

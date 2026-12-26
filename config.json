@@ -2,7 +2,6 @@
   "base_url": "http://localhost:1234/v1",
   "inference": "direct",
   "model": "qwen3-vl-8b",
-  "api_key": "not-needed",
   "max_image_width": 1280,
   "max_steps": 30,
   "action_delay": 0.4,

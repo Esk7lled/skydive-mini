@@ -464,7 +464,7 @@ def test_setup_wizard():
     check.assertFalse(wizard.needs_setup({"setup_done": True}))
     check.assertTrue(wizard.needs_setup({"setup_done": False}))
     # language table sanity
-    check.assertEqual(wizard.LANGUAGES[0], ("Auto-detect", ""))
+    check.assertEqual(wizard.LANGUAGES[0], ("English", "en"))
     codes = [c for _n, c in wizard.LANGUAGES]
     check.assertIn("en", codes)
     check.assertIn("no", codes)
