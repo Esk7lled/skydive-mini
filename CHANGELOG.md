@@ -2,6 +2,33 @@
 
 All notable changes to Skydive-mini are documented here.
 
+## [Unreleased] — reliability pass (2026-12-26)
+
+### Fixed
+- **Echo guard / TTS tail used the wall clock** — `voice.py` mixed
+  `time.time()` with `time.monotonic()`; an NTP resync, DST change or manual
+  clock adjustment could disable the echo guard or wedge the mic shut. All
+  voice timing is now monotonic.
+- **Bare `400 Bad Request` from the model server** — the vision client now
+  appends the server's error body to the exception, so the real reason
+  (e.g. "model does not support images", context overflow, bad model id)
+  shows in the status bar instead of an opaque status code.
+- **Config / learned-alias corruption** — both JSON stores are now written
+  atomically (temp file + `os.replace`), so a reader never sees a
+  half-written file and a crash mid-write cannot corrupt personal settings
+  or taught aliases.
+
+### Changed
+- **Multi-part tasks** — tasks that bundle several actions ("open youtube
+  and search for X") now carry a checklist reminder in the model context
+  ("say done only when EVERY part is visibly complete"), reducing early
+  "done" from small models.
+- Dropped the dead `frame_h` parameter from `instant._scroll_lines`.
+
+### Tests
+- selftest: 17 → 20 checks (monotonic-clock regression, multi-part note,
+  HTTP error detail, atomic JSON persistence).
+
 ## [Unreleased] — voice feel, testing & robustness pass
 
 ### Added
