@@ -99,6 +99,23 @@ Use recent action results, and follow the latest spoken guidance. For a conversa
 
 _SAY_RE = re.compile(r'\s*say\s+"(.*)"\s*$')
 
+# Generic multi-part task detector: tasks that bundle several actions with
+# "and / then / also / ," are the ones small models declare done early.
+_MULTI_PART_RE = re.compile(r"\s+(?:and|then|also|after that)\s+|\s*,\s*",
+                            re.IGNORECASE)
+
+
+def _multi_part_note(task: str) -> str:
+    """Return a checklist reminder appended to the TASK line when the task
+    clearly bundles several parts, so the model does not say done after the
+    first part. Returns "" for single-part tasks."""
+    parts = [p.strip() for p in _MULTI_PART_RE.split(task or "") if p.strip()]
+    if len(parts) >= 2:
+        return (f" (multi-part task, {len(parts)} parts: "
+                + " | ".join(parts)
+                + " — say done only when EVERY part is visibly complete)")
+    return ""
+
 
 def _pretty_status(raw_lines):
     """Show the agent's spoken replies as plain text, not raw command lines."""
@@ -882,7 +899,7 @@ def _run_task(args, overlay, ctx):
                       if args.max_image_width else img.width)
             sent_h = max(1, round(img.height * sent_w / img.width))
             limits = _coordinate_prompt(normalized, sent_w, sent_h)
-            user_text = (f"TASK: {task}\n\n{limits}\n\n"
+            user_text = (f"TASK: {task}{_multi_part_note(task)}\n\n{limits}\n\n"
                          + ("This is the initial screen.\n\n" if step == 1 else
                             "SCREEN CHANGED since your last action — react "
                             "to what is new on screen.\n\n"

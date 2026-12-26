@@ -454,6 +454,22 @@ def test_capture_and_cursor():
     assert cursor._feedback(pointer, .5, "left").size == pointer.size
 
 
+def test_multi_part_note():
+    """Tasks bundling several actions get a checklist reminder; single-part
+    tasks do not."""
+    import agent
+    from unittest import TestCase
+    check = TestCase()
+    note = agent._multi_part_note("open youtube and search for mrbeast")
+    check.assertIn("2 parts", note)
+    check.assertIn("open youtube", note)
+    check.assertIn("search for mrbeast", note)
+    check.assertEqual(agent._multi_part_note("open notepad"), "")
+    check.assertEqual(agent._multi_part_note(""), "")
+    check.assertIn("3 parts", agent._multi_part_note(
+        "open paint, draw a circle, then save it"))
+
+
 def test_planning():
     import agent
     import threading
@@ -506,6 +522,7 @@ def run_all() -> int:
         ("coordinate_mode override", test_coordinate_mode_override),
         ("action recovery", test_action_recovery),
         ("keyboard and input failures", test_controls),
+        ("multi-part task note", test_multi_part_note),
         ("optional planning model", test_planning),
         ("stop during inference", test_cancellation),
         ("screen capture and cursor", test_capture_and_cursor),
