@@ -1256,82 +1256,74 @@ def _open_task_args(task, max_steps=3):
     return args
 
 
-def test_open_uses_model_first_then_fallback():
-    """A bare `open` skips the instant path; if the model fails, the
-    instant alias-open runs once as a fallback."""
+def test_open_keyboard_search():
+    """A bare `open` runs the deterministic Win-key search sequence and
+    never touches the model or the instant path when a window appears."""
     from unittest.mock import patch, Mock
     import threading
     import agent
     import actions
-    from PIL import Image
 
     args = _open_task_args("open notepad")
     ctx = actions.Context(native=False)  # live (not dry-run)
     overlay = Mock(stop_event=threading.Event())
-    frame = Image.new("RGB", (1280, 720))
-    def stream(*unused):
-        yield "fail not found\n", 1.0
     with patch.object(agent, "run_instant_task", return_value=True) as instant_run, \
-            patch.object(agent, "capture_screen", return_value=(frame, (0, 0))), \
-            patch.object(agent, "_foreground_id", return_value=1), \
-            patch.object(agent.VisionClient, "stream_vision", stream), \
-            patch.object(actions, "execute_command",
-                         side_effect=["FAIL: not found", "opened 'notepad'"]) as execute:
+            patch.object(agent, "make_client") as make_client, \
+            patch.object(agent.wininput, "list_visible_windows", return_value=[]), \
+            patch.object(agent, "_verify_window_appeared", return_value=True), \
+            patch.object(actions, "execute_command", return_value="ok") as execute:
         agent._run_task(args, overlay, ctx)
-    instant_run.assert_not_called()  # model first, not instant
-    assert [call.args[0].verb for call in execute.call_args_list] == ["fail", "open"]
-    assert any("fallback" in str(call) for call in overlay.post_status.call_args_list)
+    instant_run.assert_not_called()
+    make_client.assert_not_called()
+    assert [call.args[0].verb for call in execute.call_args_list] == [
+        "press", "wait", "type", "wait", "press"]
+    assert execute.call_args_list[0].args[0].args["keys"] == "win"
+    assert execute.call_args_list[2].args[0].args["text"] == "notepad"
+    assert any("keyboard search" in str(call)
+               for call in overlay.post_status.call_args_list)
 
 
-def test_open_no_fallback_on_done():
-    """A successful model-driven open never triggers the fallback."""
+def test_open_search_fails_then_fallback():
+    """No window after the keyboard search -> instant alias-open once."""
     from unittest.mock import patch, Mock
     import threading
     import agent
     import actions
-    from PIL import Image
 
     args = _open_task_args("open notepad")
     ctx = actions.Context(native=False)
     overlay = Mock(stop_event=threading.Event())
-    frame = Image.new("RGB", (1280, 720))
-    replies = ["done opened", "done opened"]
-    def stream(*unused):
-        yield replies.pop(0), 1.0
     with patch.object(agent, "run_instant_task", return_value=True) as instant_run, \
-            patch.object(agent, "capture_screen", return_value=(frame, (0, 0))), \
-            patch.object(agent, "_foreground_id", return_value=1), \
-            patch.object(agent.VisionClient, "stream_vision", stream), \
-            patch.object(actions, "execute_command", return_value="DONE: opened") as execute:
+            patch.object(agent, "make_client") as make_client, \
+            patch.object(agent.wininput, "list_visible_windows", return_value=[]), \
+            patch.object(agent, "_verify_window_appeared", return_value=False), \
+            patch.object(actions, "execute_command", return_value="ok") as execute:
         agent._run_task(args, overlay, ctx)
     instant_run.assert_not_called()
-    assert execute.call_count == 1
+    make_client.assert_not_called()
+    assert [call.args[0].verb for call in execute.call_args_list] == [
+        "press", "wait", "type", "wait", "press", "open"]
+    assert any("fallback" in str(call)
+               for call in overlay.post_status.call_args_list)
 
 
-def test_open_no_fallback_when_model_used_open():
-    """If the model itself used `open` successfully, no fallback runs."""
+def test_open_search_error_goes_straight_to_fallback():
+    """A failed first keypress aborts the search and falls back."""
     from unittest.mock import patch, Mock
     import threading
     import agent
     import actions
-    from PIL import Image
 
-    args = _open_task_args("open notepad", max_steps=3)
+    args = _open_task_args("open notepad")
     ctx = actions.Context(native=False)
     overlay = Mock(stop_event=threading.Event())
-    frame = Image.new("RGB", (1280, 720))
-    replies = ["open notepad\n", "done opened"]
-    def stream(*unused):
-        yield replies.pop(0), 1.0
     with patch.object(agent, "run_instant_task", return_value=True) as instant_run, \
-            patch.object(agent, "capture_screen", return_value=(frame, (0, 0))), \
-            patch.object(agent, "_foreground_id", return_value=1), \
-            patch.object(agent.VisionClient, "stream_vision", stream), \
+            patch.object(agent.wininput, "list_visible_windows", return_value=[]), \
             patch.object(actions, "execute_command",
-                         side_effect=["opened 'notepad'", "DONE: opened"]) as execute:
+                         side_effect=["ERROR: boom", "opened 'notepad'"]) as execute:
         agent._run_task(args, overlay, ctx)
     instant_run.assert_not_called()
-    assert [call.args[0].verb for call in execute.call_args_list] == ["open", "done"]
+    assert [call.args[0].verb for call in execute.call_args_list] == ["press", "open"]
 
 
 def test_non_open_instant_still_fast():
@@ -1423,9 +1415,9 @@ def run_all() -> int:
         ("conversational fast-path", test_converse),
         ("greeting does not start agent", test_greeting_does_not_start_agent),
         ("open_name detection", test_open_name),
-        ("open uses model first, then fallback", test_open_uses_model_first_then_fallback),
-        ("open no fallback on done", test_open_no_fallback_on_done),
-        ("open no fallback when model used open", test_open_no_fallback_when_model_used_open),
+        ("open keyboard search", test_open_keyboard_search),
+        ("open search fails then fallback", test_open_search_fails_then_fallback),
+        ("open search error goes to fallback", test_open_search_error_goes_straight_to_fallback),
         ("non-open instant still fast", test_non_open_instant_still_fast),
         ("safety: basic actions never prompt", test_safety_basic_actions_never_prompt),
     ]:
