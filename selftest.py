@@ -768,6 +768,72 @@ def test_stop_releases_held_keys():
     assert not ctx._held_keys, "held keys must be released on stop"
 
 
+def test_planner_subgoals():
+    """A multi-part task: an early `done` with pending subgoals is
+    rejected once; the task completes only after every part is acted on."""
+    from unittest.mock import patch, Mock
+    import threading
+    import agent
+    import actions
+    from PIL import Image
+
+    args = agent.make_args("open youtube and search for mrbeast", headless=True,
+                           mode="background")
+    args.inference = "http"
+    args.model, args.planner_model, args.action_delay = "qwen3-vl-2b", "", 0
+    args.fps = 0
+    args.max_steps = 4
+    ctx = actions.Context(native=False)
+    overlay = Mock(stop_event=threading.Event())
+    frame = Image.new("RGB", (1280, 720))
+    # The loop re-observes after a non-move/type action, so the final
+    # `done` must arrive in its own response.
+    replies = ["open youtube.com\n", "done early",
+               "type mrbeast\npress enter", "done verified"]
+    results = ["opened 'youtube.com'", "DONE: early", "typed [typed 7 chars: text]",
+               "pressed 'enter'", "DONE: verified"]
+    def stream(*unused):
+        yield replies.pop(0), 1.0
+    with patch.object(agent, "capture_screen", return_value=(frame, (0, 0))), \
+            patch.object(agent, "_foreground_id", return_value=1), \
+            patch.object(agent.VisionClient, "stream_vision", stream), \
+            patch.object(actions, "execute_command", side_effect=results) as execute:
+        agent._run_task(args, overlay, ctx)
+    assert [call.args[0].verb for call in execute.call_args_list] == [
+        "open", "done", "type", "press", "done"]
+    assert overlay.post_status.call_args.kwargs.get("severity") == "done"
+    assert not replies  # every scripted reply was consumed
+
+
+def test_retry_budget():
+    """Three failures on the current subgoal end the task with an honest
+    FAIL naming the subgoal — no fourth attempt."""
+    from unittest.mock import patch, Mock
+    import threading
+    import agent
+    import actions
+    from PIL import Image
+
+    args = agent.make_args("open youtube and search for mrbeast", headless=True,
+                           mode="background")
+    args.inference = "http"
+    args.model, args.planner_model, args.action_delay = "qwen3-vl-2b", "", 0
+    args.fps = 0
+    args.max_steps = 6
+    ctx = actions.Context(native=False)
+    overlay = Mock(stop_event=threading.Event())
+    frame = Image.new("RGB", (1280, 720))
+    def stream(*unused):
+        yield "click 1 2\n", 1.0
+    with patch.object(agent, "capture_screen", return_value=(frame, (0, 0))), \
+            patch.object(agent, "_foreground_id", return_value=1), \
+            patch.object(agent.VisionClient, "stream_vision", stream), \
+            patch.object(actions, "execute_command", return_value="ERROR: boom") as execute:
+        agent._run_task(args, overlay, ctx)
+    assert execute.call_count == 3, execute.call_count
+    assert any("open youtube" in str(call) for call in overlay.post_status.call_args_list)
+
+
 def run_all() -> int:
     print("Skydive-mini self-test (headless — no mic, no model)\n")
     for name, fn in [
@@ -797,6 +863,8 @@ def run_all() -> int:
         ("partial stream not executed", test_partial_stream_not_executed),
         ("invalid reply continues", test_invalid_reply_continues),
         ("stop releases held keys", test_stop_releases_held_keys),
+        ("planner subgoals", test_planner_subgoals),
+        ("per-subgoal retry budget", test_retry_budget),
     ]:
         _check(name, fn)
 

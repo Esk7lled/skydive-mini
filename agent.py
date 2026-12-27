@@ -120,6 +120,66 @@ def _multi_part_note(task: str) -> str:
     return ""
 
 
+class TaskPlan:
+    """Lightweight subgoal bookkeeping for multi-part tasks.
+
+    Single-part tasks get one subgoal and planning is a no-op: the model
+    decides `done` as before. For multi-part tasks, a subgoal is marked
+    done when a successful command's raw text mentions one of the
+    subgoal's keywords (deterministic heuristic — the model may know
+    better, which is why an early `done` is rejected only once).
+    Per-subgoal failure budget: RETRY_BUDGET failures on the current
+    subgoal ends the task with an honest FAIL naming the subgoal."""
+
+    RETRY_BUDGET = 3
+    _STOPWORDS = {"open", "the", "and", "then", "also", "for", "with",
+                  "into", "please", "a", "an", "to", "in", "on", "of"}
+
+    def __init__(self, task: str):
+        self.objective = task or ""
+        parts = [p.strip() for p in _MULTI_PART_RE.split(task or "") if p.strip()]
+        self.subgoals = parts if len(parts) >= 2 else ([task.strip()] if task.strip() else [])
+        self.done = [False] * len(self.subgoals)
+        self.failures = [0] * len(self.subgoals)
+        self.done_rejected = False
+
+    @property
+    def multi(self) -> bool:
+        return len(self.subgoals) >= 2
+
+    def pending(self) -> list:
+        return [s for s, d in zip(self.subgoals, self.done) if not d]
+
+    def current(self):
+        for s, d in zip(self.subgoals, self.done):
+            if not d:
+                return s
+        return None
+
+    def _keywords(self, subgoal: str) -> list:
+        words = re.findall(r"[a-z0-9]+", subgoal.lower())
+        return [w for w in words if len(w) >= 3 and w not in self._STOPWORDS] or words[:1]
+
+    def mark_progress(self, raw: str) -> None:
+        if not self.multi:
+            return
+        low = raw.lower()
+        for i, (subgoal, done) in enumerate(zip(self.subgoals, self.done)):
+            if not done and any(k in low for k in self._keywords(subgoal)):
+                self.done[i] = True
+
+    def record_failure(self) -> bool:
+        """Record a failure against the current subgoal. Returns True when
+        that subgoal's retry budget is exhausted."""
+        if not self.multi:
+            return False
+        for i, done in enumerate(self.done):
+            if not done:
+                self.failures[i] += 1
+                return self.failures[i] >= self.RETRY_BUDGET
+        return False
+
+
 def _pretty_status(raw_lines):
     """Show the agent's spoken replies as plain text, not raw command lines."""
     out = []
@@ -798,6 +858,7 @@ def run_agent(args, overlay) -> None:
 
 def _run_task(args, overlay, ctx):
     task = args.task
+    plan = TaskPlan(task)
     history: list = []
     step = 0
     consecutive_errors = 0
@@ -970,6 +1031,19 @@ def _run_task(args, overlay, ctx):
                     print(f"     -> {result}")
                     history.append(result)
                     outcome = actions.classify_result(result)
+                    if outcome == "done" and plan.multi and plan.pending() \
+                            and not plan.done_rejected:
+                        # Early done on a multi-part task: reject once and
+                        # feed the remaining subgoals back. A second done
+                        # is accepted (the model may know better).
+                        plan.done_rejected = True
+                        history.append("Rejected early done: subgoals still "
+                                       "pending: " + "; ".join(plan.pending())
+                                       + ". Do the next part now.")
+                        overlay.post_status("Subgoals still pending: "
+                                            + "; ".join(plan.pending()),
+                                            severity="info")
+                        break
                     if outcome in ("done", "fail"):
                         terminal = result
                         break
@@ -983,6 +1057,11 @@ def _run_task(args, overlay, ctx):
                         ctx.release_held()
                         consecutive_errors += 1
                         overlay.post_status(result, severity="error")
+                        if plan.record_failure():
+                            terminal = (f"FAIL: gave up on {plan.current()!r} "
+                                        f"after {TaskPlan.RETRY_BUDGET} failures")
+                            overlay.post_status(terminal, severity="error")
+                            break
                         if consecutive_errors >= 5:
                             print("[!] Too many consecutive errors; aborting.")
                             terminal = "FAIL: too many consecutive errors"
@@ -990,6 +1069,7 @@ def _run_task(args, overlay, ctx):
                         break
                     else:
                         consecutive_errors = 0
+                        plan.mark_progress(cmd.raw)
                         if live and cmd.verb in {"click", "double", "drag", "scroll",
                                                  "type", "press", "open", "move", "release", "wait"}:
                             last_action = cmd
