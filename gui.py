@@ -1248,6 +1248,16 @@ class Launcher:
             self.post_status("Enter a task first", "error")
             return
         self._current_task = task
+        # Conversational fast-path: greetings and small talk are answered
+        # locally instead of being sent to the vision model as a task.
+        import converse
+        reply = converse.reply_for(task)
+        if reply:
+            self.post_status(reply, "info")
+            if self._speak.get():
+                import voice
+                voice.speak(reply)
+            return
         if self._agent_running:
             self.post_status("Stop the current task before starting another.", "info")
             return

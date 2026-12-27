@@ -1196,6 +1196,42 @@ def test_language_order():
     assert set(rest) == set(setup_text.NAMES) - {"en"}
 
 
+def test_converse():
+    """Greetings and small talk get a local reply; task-like utterances
+    return None so the agent loop handles them."""
+    import converse
+    for greeting in ("hello", "Hello!", "hi", "hey there", "good morning",
+                     "hola", "bonjour", "hello world"):
+        assert converse.reply_for(greeting), greeting
+    assert converse.reply_for("thanks") == "You're welcome!"
+    assert converse.reply_for("thank you") == "You're welcome!"
+    assert converse.reply_for("who are you")
+    assert converse.reply_for("how are you")
+    assert "open" in converse.reply_for("what can you do").lower()
+    assert converse.reply_for("goodbye")
+    # Task-like utterances must NOT be swallowed by the fast-path.
+    for task in ("open notepad", "type hello", "hello world and type it",
+                 "draw a circle", "open youtube and search for mrbeast",
+                 "", "   ", "hello, open notepad"):
+        assert converse.reply_for(task) is None, task
+
+
+def test_greeting_does_not_start_agent():
+    """Saying 'hello' in the GUI posts a reply and starts no task."""
+    from unittest.mock import Mock, patch
+    import gui
+    app = gui.Launcher(None)
+    app._agent_running = False
+    app._speak = Mock()
+    app._speak.get.return_value = False
+    app._task = Mock()
+    app._task.get.return_value = "hello"
+    with patch.object(gui, "_read_config", return_value={}):
+        app._on_start()
+    assert not app._agent_running
+    assert app._status_q.get_nowait()[0].startswith(("Hello", "Hi", "Hey"))
+
+
 def run_all() -> int:
     print("Skydive-mini self-test (headless — no mic, no model)\n")
     for name, fn in [
@@ -1242,6 +1278,8 @@ def run_all() -> int:
         ("blob shows only the reply", test_blob_shows_only_reply),
         ("versioned memory store", test_memory_store),
         ("language picker order", test_language_order),
+        ("conversational fast-path", test_converse),
+        ("greeting does not start agent", test_greeting_does_not_start_agent),
     ]:
         _check(name, fn)
 

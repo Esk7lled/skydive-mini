@@ -1439,6 +1439,13 @@ def main() -> None:
             print(f"[i] You said: {cli.task}")
         except voice.VoiceError as e:
             p.error(f"voice input failed: {e}")
+        import converse
+        reply = converse.reply_for(cli.task)
+        if reply:
+            print(f"[i] {reply}")
+            if cli.speak:
+                voice.speak(reply)
+            return
 
     if cli.task is None:
         p.error("the following arguments are required: --task "
