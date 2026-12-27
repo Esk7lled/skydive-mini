@@ -1186,6 +1186,16 @@ def test_memory_store():
             actions._APP_ALIASES.update(saved_aliases)
 
 
+def test_language_order():
+    """English first, then every other language alphabetically by its
+    English name (the order the wizard's language page shows)."""
+    import setup_text
+    assert setup_text.ORDER[0] == "en"
+    rest = setup_text.ORDER[1:]
+    assert rest == sorted(rest, key=lambda c: setup_text.ENGLISH_NAMES[c].casefold())
+    assert set(rest) == set(setup_text.NAMES) - {"en"}
+
+
 def run_all() -> int:
     print("Skydive-mini self-test (headless — no mic, no model)\n")
     for name, fn in [
@@ -1231,6 +1241,7 @@ def run_all() -> int:
         ("drive search uses known stores", test_drive_search_uses_known_stores),
         ("blob shows only the reply", test_blob_shows_only_reply),
         ("versioned memory store", test_memory_store),
+        ("language picker order", test_language_order),
     ]:
         _check(name, fn)
 

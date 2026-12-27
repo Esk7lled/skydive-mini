@@ -1,5 +1,4 @@
 """Offline setup UI strings. The speech recognizer can auto-detect separately."""
-import unicodedata
 
 NAMES = {
     "en": ("English", "gb"), "no": ("Norsk bokmål", "no"), "sv": ("Svenska", "se"),
@@ -13,9 +12,20 @@ NAMES = {
 }
 
 
+# English names, used only to order the language picker: English first,
+# then every other language alphabetically by its English name.
+ENGLISH_NAMES = {
+    "ar": "Arabic", "zh": "Chinese", "cs": "Czech", "da": "Danish",
+    "nl": "Dutch", "fi": "Finnish", "fr": "French", "de": "German",
+    "he": "Hebrew", "hi": "Hindi", "id": "Indonesian", "it": "Italian",
+    "ja": "Japanese", "ko": "Korean", "no": "Norwegian", "pl": "Polish",
+    "pt": "Portuguese", "ru": "Russian", "es": "Spanish", "sv": "Swedish",
+    "tr": "Turkish",
+}
+
+
 def sort_key(code):
-    return unicodedata.normalize("NFD", NAMES[code][0].casefold()).translate(
-        dict.fromkeys(range(0x300, 0x370)))
+    return ENGLISH_NAMES.get(code, NAMES[code][0]).casefold()
 
 
 ORDER = ["en"] + sorted(NAMES.keys() - {"en"}, key=sort_key)
