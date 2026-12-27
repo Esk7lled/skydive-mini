@@ -1448,6 +1448,55 @@ def test_cursor_shown_on_keyboard_actions():
     assert moved.call_args.args == (123, 456)
 
 
+def test_mid_task_utterance_reaches_prompt():
+    """Speech heard while a task runs is fed into the next model prompt
+    as a USER SPOKE note (the listener keeps listening mid-task)."""
+    from unittest.mock import patch, Mock
+    import threading, queue
+    import agent, actions
+    from PIL import Image
+    args = agent.make_args("open notepad and type hello", headless=True,
+                           mode="background")
+    args.inference = "http"
+    args.model, args.planner_model, args.action_delay = "qwen3-vl-2b", "", 0
+    args.fps = 0
+    args.max_steps = 2
+    vq = queue.Queue()
+    vq.put("type hello world")
+    args.voice_queue = vq
+    ctx = actions.Context(native=False, dry_run=True)
+    overlay = Mock(stop_event=threading.Event())
+    frame = Image.new("RGB", (1280, 720))
+    seen = []
+    def stream(*unused):
+        seen.append(unused[2])
+        yield "done ok\n", 1.0
+    with patch.object(agent, "capture_screen", return_value=(frame, (0, 0))), \
+            patch.object(agent, "_foreground_id", return_value=1), \
+            patch.object(agent.VisionClient, "stream_vision", stream), \
+            patch.object(actions, "execute_command", return_value="DONE: ok"):
+        agent._run_task(args, overlay, ctx)
+    assert any("USER SPOKE" in p and "type hello world" in p for p in seen), seen
+
+
+def test_leftover_utterances_not_lost():
+    """Utterances heard during the final step are handed to the idle
+    path by _agent_main's finally, not dropped."""
+    from unittest.mock import patch, Mock
+    import queue
+    import gui
+    app = gui.Launcher(None)
+    app._agent_running = True
+    vq = queue.Queue()
+    vq.put("type hello")
+    args = Mock()
+    args.voice_queue = vq
+    with patch("agent.run_agent", return_value=None):
+        app._agent_main(args)
+    assert not app._agent_running
+    assert app._utterances.get_nowait() == "type hello"
+
+
 def run_all() -> int:
     print("Skydive-mini self-test (headless — no mic, no model)\n")
     for name, fn in [
@@ -1505,6 +1554,8 @@ def run_all() -> int:
         ("direct client cached across tasks", test_direct_client_cached),
         ("generation token bound", test_max_tokens_bounded),
         ("cursor shown on keyboard actions", test_cursor_shown_on_keyboard_actions),
+        ("mid-task utterance reaches prompt", test_mid_task_utterance_reaches_prompt),
+        ("leftover utterances not lost", test_leftover_utterances_not_lost),
     ]:
         _check(name, fn)
 

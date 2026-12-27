@@ -1291,14 +1291,17 @@ class Launcher:
                 self.post_status("No task is running", "info")
             return
         # The blob shows only the assistant's reply (via _poll status),
-        # never the user's own words.
+        # never the user's own words. But give visible feedback that the
+        # utterance was heard, so mid-task corrections don't look ignored.
         if self._agent_running:
             self._voice_queue.put(text)
+            self.post_status(f'Heard: "{text[:60]}"', "info")
         else:
             self._utterances.put(text)
 
     def _agent_main(self, args) -> None:
         import agent
+        voice_queue = getattr(args, "voice_queue", None)
         try:
             agent.run_agent(args, self)
         except Exception as e:  # noqa: BLE001
@@ -1307,6 +1310,16 @@ class Launcher:
                              "(details in %APPDATA%/skydive-mini/crash.log)")
         finally:
             self._agent_running = False
+            # Utterances heard during the final step never got drained by
+            # the loop; hand them to the idle path so they start a new
+            # task instead of being lost. Drain the queue this task used,
+            # not self._voice_queue (a new task may have replaced it).
+            if voice_queue is not None:
+                try:
+                    while True:
+                        self._utterances.put(voice_queue.get_nowait())
+                except queue.Empty:
+                    pass
 
     def _poll(self) -> None:
         try:
@@ -1326,6 +1339,7 @@ class Launcher:
                     continue
                 if self._agent_running:
                     self._voice_queue.put(utterance)
+                    self.post_status(f'Heard: "{utterance[:60]}"', "info")
                 else:
                     self._task.delete("1.0", "end")
                     self._task.insert("1.0", utterance)
