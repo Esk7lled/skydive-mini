@@ -1621,6 +1621,94 @@ def test_loop_uses_feeder_frame():
     grab.assert_not_called()  # frame came from the feeder
 
 
+def test_detail_crop_parsing():
+    """`detail` and `crop` parse; malformed crops are rejected."""
+    import commands
+    cmd = commands.parse_line("detail")
+    assert isinstance(cmd, commands.Command) and cmd.verb == "detail"
+    cmd = commands.parse_line("crop 10 20 30 40")
+    assert isinstance(cmd, commands.Command) and cmd.verb == "crop"
+    assert cmd.args == {"x1": 10, "y1": 20, "x2": 30, "y2": 40}
+    assert isinstance(commands.parse_line("crop 10 20"), commands.Rejected)
+    assert isinstance(commands.parse_line("crop a b c d"), commands.Rejected)
+    assert "detail" in commands.GUIDE_VERBS and "crop" in commands.GUIDE_VERBS
+    assert "detail" not in commands.MUTATING and "crop" not in commands.MUTATING
+
+
+def test_detail_requests_native_frame():
+    """`detail` makes the next step capture at native resolution
+    (max_width=0) instead of the downscaled feed."""
+    from unittest.mock import patch, Mock
+    import threading
+    import agent
+    import actions
+    from PIL import Image
+
+    args = agent.make_args("read the small text", headless=True, mode="background")
+    args.inference = "http"
+    args.model, args.planner_model, args.action_delay = "qwen3-vl-2b", "", 0
+    args.fps = 0  # no feeder: direct captures, so widths are observable
+    args.max_steps = 2
+    ctx = actions.Context(native=False, dry_run=False)
+    overlay = Mock(stop_event=threading.Event())
+    frame = Image.new("RGB", (1280, 720))
+    widths = []
+    def fake_capture(max_width=0):
+        widths.append(max_width)
+        return frame, (0, 0)
+    replies = ["detail\n", "done read it"]
+    def stream(*unused):
+        yield replies.pop(0), 1.0
+    def fake_execute(cmd, _ctx):
+        if cmd.verb == "detail":
+            _ctx.detail_request = True
+            return "detail requested for next frame"
+        return "DONE: read it"
+    with patch.object(agent, "capture_screen", side_effect=fake_capture), \
+            patch.object(agent, "_foreground_id", return_value=1), \
+            patch.object(agent.VisionClient, "stream_vision", stream), \
+            patch.object(actions, "execute_command", side_effect=fake_execute) as execute:
+        agent._run_task(args, overlay, ctx)
+    assert widths == [args.max_image_width, 0], widths
+    assert [call.args[0].verb for call in execute.call_args_list] == ["detail", "done"]
+
+
+def test_crop_requests_region():
+    """`crop` makes the next step capture that region at full resolution."""
+    from unittest.mock import patch, Mock
+    import threading
+    import agent
+    import actions
+    from PIL import Image
+
+    args = agent.make_args("zoom into the button", headless=True, mode="background")
+    args.inference = "http"
+    args.model, args.planner_model, args.action_delay = "other-model", "", 0
+    args.fps = 0
+    args.max_steps = 2
+    ctx = actions.Context(native=False, dry_run=False)
+    overlay = Mock(stop_event=threading.Event())
+    frame = Image.new("RGB", (1280, 720))
+    replies = ['crop 100 100 500 400\n', "done zoomed"]
+    def stream(*unused):
+        yield replies.pop(0), 1.0
+    def fake_execute(cmd, _ctx):
+        if cmd.verb == "crop":
+            _ctx.crop_request = (cmd.args["x1"], cmd.args["y1"],
+                                 cmd.args["x2"], cmd.args["y2"])
+            return "crop requested"
+        return "DONE: zoomed"
+    with patch.object(agent, "capture_screen", return_value=(frame, (0, 0))), \
+            patch.object(agent, "_foreground_id", return_value=1), \
+            patch.object(agent.VisionClient, "stream_vision", stream), \
+            patch.object(agent, "capture_region",
+                         return_value=(frame, (100, 100))) as region, \
+            patch.object(actions, "execute_command", side_effect=fake_execute) as execute:
+        agent._run_task(args, overlay, ctx)
+    region.assert_called_once_with(100, 100, 400, 300)
+    assert [call.args[0].verb for call in execute.call_args_list] == ["crop", "done"]
+
+
 def run_all() -> int:
     print("Skydive-mini self-test (headless — no mic, no model)\n")
     for name, fn in [
@@ -1685,6 +1773,9 @@ def run_all() -> int:
         ("preload warms cached client", test_preload_warms_cached_client),
         ("frame feeder latest", test_frame_feeder_latest),
         ("loop uses feeder frame", test_loop_uses_feeder_frame),
+        ("detail/crop parsing", test_detail_crop_parsing),
+        ("detail requests native frame", test_detail_requests_native_frame),
+        ("crop requests region", test_crop_requests_region),
     ]:
         _check(name, fn)
 

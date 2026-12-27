@@ -8,6 +8,8 @@ a line is executed as soon as it arrives:
     press KEY[+KEY]     hold KEY | release KEY                    wait MS
     open "Notepad"      say "short spoken reply"                  note "..."
     point X Y ["label"] (Guide: show, never act)
+    detail              (next frame at full resolution)
+    crop X1 Y1 X2 Y2    (next frame: that region at full resolution)
     done "summary"      fail "reason"
 
 Coordinates are mapped to the captured screen by agent.py. The parser is lenient with what models
@@ -25,7 +27,7 @@ from typing import Any, Union
 VERBS = {
     "move", "click", "double", "drag", "scroll", "type", "press",
     "hold", "release", "wait", "open", "say", "done", "fail",
-    "point", "note",
+    "point", "note", "detail", "crop",
 }
 VERB_ALIASES = {
     "doubleclick": "double", "double_click": "double", "dblclick": "double",
@@ -39,7 +41,9 @@ VERB_ALIASES = {
 MUTATING = {"click", "double", "drag", "type", "press", "hold",
             "release", "scroll", "open"}
 # Guide mode shows, it never acts: only these verbs run in guide mode.
-GUIDE_VERBS = {"say", "done", "fail", "note", "wait", "point"}
+# detail/crop only request a better view, so they are observation, not action.
+GUIDE_VERBS = {"say", "done", "fail", "note", "wait", "point",
+               "detail", "crop"}
 STRING_VERBS = {"type", "say", "done", "fail", "note", "open", "point"}
 MAX_WAIT_MS = 10_000
 MAX_TYPE_CHARS = 2_000
@@ -229,6 +233,15 @@ def parse_line(line: str, index: int = 0) -> "Parsed | None":
             if not name or len(name) > MAX_OPEN_CHARS:
                 return Rejected(line, "open needs a name", index)
             return Command("open", {"name": name}, line, index)
+        if verb == "detail":
+            return Command("detail", {}, line, index)
+        if verb == "crop":
+            nums = _nums(tokens, 4)
+            if nums is None:
+                return Rejected(line, "crop needs X1 Y1 X2 Y2", index)
+            return Command("crop", {"x1": nums[0], "y1": nums[1],
+                                    "x2": nums[2], "y2": nums[3]},
+                          line, index)
         if verb in ("say", "note", "done", "fail"):
             text = _unquote(tail) if tail[:1] in ("\"", "'") else tail
             return Command(verb, {"text": text}, line, index)
@@ -269,7 +282,7 @@ def parse_lines(text: str) -> "tuple[list, list]":
             continue
         if in_fence and not re.match(r"^\s*(move|click|double|drag|scroll|"
                                      r"type|press|hold|release|wait|open|say|"
-                                     r"done|fail|point|note|write|key|sleep|"
+                                     r"done|fail|point|note|detail|crop|write|key|sleep|"
                                      r"finish|hover|mouse_move|rightclick|"
                                      r"doubleclick|dblclick|complete|success|"
                                      r"error)\b", stripped, re.I):

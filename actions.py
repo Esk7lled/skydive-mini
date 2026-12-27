@@ -50,6 +50,10 @@ class Context:
         self.guide = guide
         self.native = wininput.available() if native is None else native
         self._held_keys: set = set()
+        # Set by `detail` / `crop` commands; the agent loop reads and
+        # clears them to capture the next frame at full resolution.
+        self.detail_request = False
+        self.crop_request = None  # (x1, y1, x2, y2) in physical pixels
 
     def release_held(self) -> None:
         """Let go of any keys the agent is holding (stop / abort)."""
@@ -84,6 +88,19 @@ def execute_command(cmd: Command, ctx: Context) -> str:
         label = cmd.args.get("label", "")
         return (f"POINT: ({cmd.args['x']}, {cmd.args['y']})"
                 + (f" \"{label}\"" if label else ""))
+    if verb == "detail":
+        # Observation only: ask the loop for a full-resolution frame next.
+        if not ctx.dry_run:
+            ctx.detail_request = True
+        return "detail requested for next frame"
+    if verb == "crop":
+        x1, y1, x2, y2 = (cmd.args["x1"], cmd.args["y1"],
+                          cmd.args["x2"], cmd.args["y2"])
+        if x2 <= x1 or y2 <= y1:
+            raise ActionError(f"crop needs x2 > x1 and y2 > y1, got {x1} {y1} {x2} {y2}")
+        if not ctx.dry_run:
+            ctx.crop_request = (x1, y1, x2, y2)
+        return f"crop requested: ({x1}, {y1}) -> ({x2}, {y2})"
 
     # Guide mode refuses everything that changes the outside world.
     if ctx.guide:

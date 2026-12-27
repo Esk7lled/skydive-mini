@@ -91,6 +91,10 @@ open "app name or https://URL"
 click X Y [right] | double X Y | move X Y | drag X1 Y1 X2 Y2
 scroll X Y DX DY | type "text" | press ctrl+s | press enter
 hold KEY | release KEY | wait MS | point X Y "hint" | say "answer"
+detail | crop X1 Y1 X2 Y2
+    (screenshots are downscaled; if small text or a small control is hard
+    to read, emit `detail` for a full-resolution frame, or `crop` to zoom
+    into a region of the current screenshot)
 done "short summary" only when ALL parts are visibly complete
 fail "reason" if unable to safely continue.
 Use common app or site names for open. For conversation say an answer then done.
@@ -1161,6 +1165,8 @@ def _run_task(args, overlay, ctx):
         print(f"[i] Using model: {args.model} via {client.base_url}")
 
     pending_nav = None  # host from a typed URL, verified on next Enter
+    pending_detail = False  # model asked for a full-resolution frame
+    pending_crop = None  # (x1, y1, x2, y2) physical pixels to zoom into
     voice_notes = []
     last_action = None
     blocked_repeats = 0
@@ -1179,11 +1185,20 @@ def _run_task(args, overlay, ctx):
             blocked_repeats = 0
             voice_notes = (voice_notes + updates)[-4:]
 
-        # 1. Perceive (freshest feeder frame, else capture directly)
+        # 1. Perceive (freshest feeder frame, else capture directly).
+        # A `detail` / `crop` request from the previous step captures at
+        # full resolution instead of the downscaled feed.
         focused = _foreground_id() if live else None
         _t_capture = time.perf_counter()
         if args.mock:
             img, origin = Image.new("RGB", (640, 360)), (0, 0)
+        elif pending_crop is not None:
+            x1, y1, x2, y2 = pending_crop
+            pending_crop = None
+            img, origin = capture_region(x1, y1, x2 - x1, y2 - y1)
+        elif pending_detail:
+            pending_detail = False
+            img, origin = capture_screen(0)  # native resolution
         else:
             fed = feeder.latest(max_age=frame_interval * 1.5) if feeder else None
             if fed is not None:
@@ -1352,6 +1367,12 @@ def _run_task(args, overlay, ctx):
                         break
                     else:
                         consecutive_errors = 0
+                        if ctx.detail_request:
+                            ctx.detail_request = False
+                            pending_detail = True
+                        if ctx.crop_request is not None:
+                            pending_crop = ctx.crop_request
+                            ctx.crop_request = None
                         plan.mark_progress(cmd.raw)
                         if live and before_hwnds is not None \
                                 and not _verify_window_appeared(before_hwnds):
@@ -1556,7 +1577,7 @@ def make_args(task: str, dry_run: bool = False, mock: bool = False,
         else cfg.get("action_delay", 0.4)
     args.history_size = args.history_size or cfg.get("history_size", 8)
     args.max_image_width = args.max_image_width if args.max_image_width \
-        is not None else cfg.get("max_image_width", 1280)
+        is not None else cfg.get("max_image_width", 768)
     args.fps = args.fps if args.fps is not None else cfg.get("fps", 0)
     return args
 

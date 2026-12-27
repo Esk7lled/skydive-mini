@@ -2,7 +2,7 @@
   "base_url": "http://localhost:1234/v1",
   "inference": "direct",
   "model": "qwen3-vl-8b",
-  "max_image_width": 1280,
+  "max_image_width": 768,
   "max_steps": 30,
   "action_delay": 0.4,
   "fps": 1,

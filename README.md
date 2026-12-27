@@ -269,7 +269,7 @@ permissions, discovery, and update-signature integrity.
 | `auto_update` | `true` | Check GitHub for signed releases at startup |
 | `ask_commands`, `ask_files` | enabled in setup | Ask about commands and potential file sharing |
 | `voice_speed`, `voice_volume` | 190, 100 | Speech rate and volume percentage |
-| `max_image_width` | `1280` | Screenshots are downscaled to this width |
+| `max_image_width` | `768` | Screenshots are downscaled to this width; the model can request a full-resolution frame with `detail` or zoom into a region with `crop X1 Y1 X2 Y2` |
 | `max_steps` | `30` | Agent loop cap per task |
 | `action_delay` | `0.4` | Base pause between actions (adaptive: skipped when the screen changed or the model was slow) |
 | `fps` | `1` | Target frame rate for the agent loop (frames per second). `0` = unlimited (event-driven). The model call is blocking, so this is a floor: it stops the loop running faster than the target but cannot make a slow model faster |
