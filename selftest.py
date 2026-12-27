@@ -1558,6 +1558,69 @@ def test_preload_warms_cached_client():
     make_client2.assert_not_called()
 
 
+def test_frame_feeder_latest():
+    """The feeder captures in the background and serves the freshest
+    frame; stale or missing slots return None."""
+    import time
+    from unittest.mock import patch
+    from PIL import Image
+    import agent
+    frames = iter([Image.new("RGB", (64, 48)), Image.new("RGB", (64, 48))])
+    with patch.object(agent, "capture_screen",
+                      side_effect=lambda w: (next(frames), (0, 0))):
+        feeder = agent._FrameFeeder(1280, 0.05)
+        assert feeder.latest() is None  # nothing captured yet
+        feeder.start()
+        try:
+            deadline = time.monotonic() + 2
+            while feeder.latest() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert feeder.latest() is not None
+        finally:
+            feeder.stop()
+        time.sleep(0.05)
+        assert feeder.latest(max_age=0.001) is None  # stopped: slot is stale
+    assert not feeder._thread or not feeder._thread.is_alive()
+
+
+def test_loop_uses_feeder_frame():
+    """With fps set, the loop takes frames from the feeder instead of
+    capturing serially on every step."""
+    from unittest.mock import patch, Mock
+    import threading
+    import agent
+    import actions
+    from PIL import Image
+
+    args = agent.make_args("test a task", headless=True, mode="background")
+    args.inference = "http"
+    args.model, args.planner_model, args.action_delay = "qwen3-vl-2b", "", 0
+    args.fps = 1
+    args.max_steps = 1
+    ctx = actions.Context(native=False, dry_run=True)
+    overlay = Mock(stop_event=threading.Event())
+    fed_frame = Image.new("RGB", (1280, 720))
+    fed_frame.info["screen_size"] = (1280, 720)
+    class FakeFeeder:
+        def __init__(self, *a, **k):
+            pass
+        def start(self):
+            pass
+        def stop(self):
+            pass
+        def latest(self, max_age=None):
+            return fed_frame, (0, 0)
+    def stream(*unused):
+        yield "done fed\n", 1.0
+    with patch.object(agent, "_FrameFeeder", FakeFeeder), \
+            patch.object(agent, "capture_screen") as grab, \
+            patch.object(agent, "_foreground_id", return_value=1), \
+            patch.object(agent.VisionClient, "stream_vision", stream), \
+            patch.object(actions, "execute_command", return_value="DONE: fed"):
+        agent._run_task(args, overlay, ctx)
+    grab.assert_not_called()  # frame came from the feeder
+
+
 def run_all() -> int:
     print("Skydive-mini self-test (headless — no mic, no model)\n")
     for name, fn in [
@@ -1620,6 +1683,8 @@ def run_all() -> int:
         ("leftover utterances not lost", test_leftover_utterances_not_lost),
         ("preload + STT defaults", test_preload_and_stt_defaults),
         ("preload warms cached client", test_preload_warms_cached_client),
+        ("frame feeder latest", test_frame_feeder_latest),
+        ("loop uses feeder frame", test_loop_uses_feeder_frame),
     ]:
         _check(name, fn)
 

@@ -1022,6 +1022,57 @@ def _window_looks_like(name: str, windows, before: set) -> bool:
     return any(token in title.lower() for _h, _p, title in new)
 
 
+class _FrameFeeder:
+    """Background capture at the configured fps, so the model is fed a
+    fresh frame every second even while a model call is still running.
+    The main loop takes the latest frame from the slot instead of
+    capturing serially; a stale or missing slot falls back to a direct
+    capture. Capture failures are recorded, never raised."""
+
+    def __init__(self, max_width: int, interval: float):
+        self._max_width = max_width
+        self._interval = max(0.05, interval)
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._slot = None  # (img, origin, monotonic timestamp)
+        self._thread = None
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                         name="FrameFeeder")
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        t = self._thread
+        self._thread = None
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=2.0)
+
+    def latest(self, max_age: float | None = None):
+        """The freshest (img, origin), or None if there is none or it is
+        older than `max_age` seconds."""
+        with self._lock:
+            slot = self._slot
+        if slot is None:
+            return None
+        if max_age is not None and time.monotonic() - slot[2] > max_age:
+            return None
+        return slot[0], slot[1]
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                img, origin = capture_screen(self._max_width)
+                with self._lock:
+                    self._slot = (img, origin, time.monotonic())
+            except Exception:  # noqa: BLE001 - main loop falls back
+                pass
+            self._stop.wait(self._interval)
+
+
 def _run_task(args, overlay, ctx):
     task = args.task
     _perf_reset()
@@ -1062,6 +1113,15 @@ def _run_task(args, overlay, ctx):
     if not args.mock and pending_open_fallback is None and \
             run_instant_task(task, ctx, overlay, speak=getattr(args, "speak", False)):
         return
+
+    # Background frame feed at the configured fps (default 1): the model
+    # is always fed a frame captured within the last second, even while
+    # a model call is still running. Falls back to direct capture when
+    # the slot is empty or stale.
+    feeder = None
+    if not args.mock and frame_interval > 0:
+        feeder = _FrameFeeder(args.max_image_width, frame_interval)
+        feeder.start()
 
     client = None
     normalized = False
@@ -1119,13 +1179,17 @@ def _run_task(args, overlay, ctx):
             blocked_repeats = 0
             voice_notes = (voice_notes + updates)[-4:]
 
-        # 1. Perceive
+        # 1. Perceive (freshest feeder frame, else capture directly)
         focused = _foreground_id() if live else None
         _t_capture = time.perf_counter()
         if args.mock:
             img, origin = Image.new("RGB", (640, 360)), (0, 0)
         else:
-            img, origin = capture_screen(args.max_image_width)
+            fed = feeder.latest(max_age=frame_interval * 1.5) if feeder else None
+            if fed is not None:
+                img, origin = fed
+            else:
+                img, origin = capture_screen(args.max_image_width)
         PERF["last_capture_ms"] = round((time.perf_counter() - _t_capture) * 1000, 1)
         last_frame_at = time.monotonic()
         screen_size = img.info.get("screen_size", img.size)
@@ -1447,6 +1511,9 @@ def _run_task(args, overlay, ctx):
                         overlay.post_status(
                             f"FAIL: could not open {pending_open_fallback}: "
                             f"{result}", severity="error")
+
+    if feeder is not None:
+        feeder.stop()
 
     # Direct clients stay cached (loaded) across tasks: unloading here
     # would force a ~minute reload on the next task. A second model
