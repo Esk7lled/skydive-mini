@@ -255,40 +255,61 @@ def press_combo(keys: str) -> bool:
 
 def type_string(text: str) -> bool:
     """Type a string: mapped characters via SendInput, anything the keyboard
-    layout cannot produce (emoji, CJK, ...) via a tagged ctrl+v paste."""
+    layout cannot produce (emoji, CJK, ...) via a tagged ctrl+v paste.
+
+    Events are sent incrementally, in order, in small chunks with a short
+    pause between chunks: one giant SendInput batch drops characters in
+    Tkinter apps (IDLE), and pasting unmappable runs before the preceding
+    keystrokes scrambles the text."""
     if not text:
         return True
-    inputs = []
-    run = ""  # buffer of unmappable characters
+    pending: list = []
+    ok = True
 
-    def flush_run():
-        nonlocal run
+    def flush() -> bool:
+        nonlocal pending, ok
+        if pending:
+            if not _send(pending):
+                ok = False
+            pending = []
+            time.sleep(0.012)  # let the target app process the chunk
+        return ok
+
+    def emit(ev) -> None:
+        pending.append(ev)
+        if len(pending) >= 8:
+            flush()
+
+    def paste_run(run: str) -> None:
         if run:
-            _paste(run)
-            run = ""
+            flush()  # preceding keystrokes first, then the paste
+            if not _paste(run):
+                ok = False
 
+    run = ""  # buffer of unmappable characters
     for ch in text:
         if ch == "\n":
-            flush_run()
-            inputs.append(_key(0x0D))
-            inputs.append(_key(0x0D, up=True))
+            paste_run(run)
+            run = ""
+            emit(_key(0x0D))
+            emit(_key(0x0D, up=True))
             continue
         vk = vk_for(ch)
         if vk is None:
             run += ch
             continue
-        flush_run()
+        paste_run(run)
+        run = ""
         shift = vk_shift_state(ch)
         if shift & 1:
-            inputs.append(_key(0x10))  # shift down
-        inputs.append(_key(vk, extended=vk in _EXTENDED))
-        inputs.append(_key(vk, up=True, extended=vk in _EXTENDED))
+            emit(_key(0x10))  # shift down
+        emit(_key(vk, extended=vk in _EXTENDED))
+        emit(_key(vk, up=True, extended=vk in _EXTENDED))
         if shift & 1:
-            inputs.append(_key(0x10, up=True))  # shift up
-    flush_run()
-    if inputs:
-        return _send(inputs)
-    return True
+            emit(_key(0x10, up=True))  # shift up
+    paste_run(run)
+    flush()
+    return ok
 
 
 def _declare_clipboard_prototypes() -> None:

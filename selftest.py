@@ -1709,6 +1709,73 @@ def test_crop_requests_region():
     assert [call.args[0].verb for call in execute.call_args_list] == ["crop", "done"]
 
 
+def test_type_string_order():
+    """Unmappable characters paste AFTER the preceding keystrokes, in
+    order — never before them."""
+    from unittest.mock import patch
+    import wininput
+    events = []
+    def fake_send(inputs):
+        events.append(("send", [ev.union.ki.wVk for ev in inputs]))
+        return True
+    def fake_paste(text):
+        events.append(("paste", text))
+        return True
+    with patch.object(wininput, "_send", side_effect=fake_send), \
+            patch.object(wininput, "_paste", side_effect=fake_paste), \
+            patch.object(wininput, "time") as fake_time:
+        fake_time.sleep.return_value = None
+        assert wininput.type_string("ab\U0001F600cd")
+    kinds = [kind for kind, _ in events]
+    assert kinds == ["send", "paste", "send"], events
+    assert events[1] == ("paste", "\U0001F600")
+
+
+def test_long_type_pastes():
+    """Long ASCII text pastes atomically; short text types key-by-key."""
+    from unittest.mock import patch
+    import actions
+    with patch.object(actions, "ctx_native", return_value=True), \
+            patch.object(actions, "_paste_clipboard") as paste, \
+            patch.object(actions.wininput, "type_string", return_value=True) as keys:
+        actions._type("x" * 50)
+        paste.assert_called_once_with("x" * 50)
+        keys.assert_not_called()
+        actions._type("hi")
+        keys.assert_called_once_with("hi")
+
+
+def test_duplicate_type_blocked():
+    """Re-typing the exact same text is blocked with feedback instead
+    of duplicating it on screen."""
+    from unittest.mock import patch, Mock
+    import threading
+    import agent
+    import actions
+    from PIL import Image
+
+    args = agent.make_args("type hello twice", headless=True, mode="background")
+    args.inference = "http"
+    args.model, args.planner_model, args.action_delay = "qwen3-vl-2b", "", 0
+    args.fps = 0
+    args.max_steps = 3
+    ctx = actions.Context(native=False, dry_run=True)
+    overlay = Mock(stop_event=threading.Event())
+    frame = Image.new("RGB", (1280, 720))
+    replies = ['type "hello"\n', 'type "hello"\n', "done ok"]
+    def stream(*unused):
+        yield replies.pop(0), 1.0
+    def fake_execute(cmd, _ctx):
+        return "DONE: ok" if cmd.verb == "done" else "ok"
+    with patch.object(agent, "run_instant_task", return_value=False), \
+            patch.object(agent, "capture_screen", return_value=(frame, (0, 0))), \
+            patch.object(agent, "_foreground_id", return_value=1), \
+            patch.object(agent.VisionClient, "stream_vision", stream), \
+            patch.object(actions, "execute_command", side_effect=fake_execute) as execute:
+        agent._run_task(args, overlay, ctx)
+    assert [call.args[0].verb for call in execute.call_args_list] == ["type", "done"]
+
+
 def run_all() -> int:
     print("Skydive-mini self-test (headless — no mic, no model)\n")
     for name, fn in [
@@ -1776,6 +1843,9 @@ def run_all() -> int:
         ("detail/crop parsing", test_detail_crop_parsing),
         ("detail requests native frame", test_detail_requests_native_frame),
         ("crop requests region", test_crop_requests_region),
+        ("type_string order", test_type_string_order),
+        ("long type pastes", test_long_type_pastes),
+        ("duplicate type blocked", test_duplicate_type_blocked),
     ]:
         _check(name, fn)
 

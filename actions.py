@@ -355,6 +355,14 @@ def _press(keys: str) -> None:
 def _type(text: str) -> None:
     _show_cursor()
     if ctx_native():
+        # Long ASCII text (code, paragraphs) pastes atomically instead of
+        # key-by-key: no dropped spaces or characters in Tkinter apps.
+        if len(text) > 40 and text.isascii():
+            try:
+                _paste_clipboard(text)
+                return
+            except Exception:  # noqa: BLE001 - fall through to keystrokes
+                pass
         if not wininput.type_string(text):
             _type_fallback(text)
     else:
@@ -376,7 +384,10 @@ def _paste_clipboard(text: str) -> None:
     saved = wininput.get_clipboard_text()
     try:
         wininput.set_clipboard_text(text)
-        pyautogui.hotkey("ctrl", "v")
+        if ctx_native():
+            wininput.press_combo("ctrl+v")  # tagged, like all agent input
+        else:
+            pyautogui.hotkey("ctrl", "v")
         time.sleep(0.1)
     finally:
         if saved is not None:

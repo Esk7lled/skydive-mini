@@ -98,6 +98,7 @@ detail | crop X1 Y1 X2 Y2
 done "short summary" only when ALL parts are visibly complete
 fail "reason" if unable to safely continue.
 Use common app or site names for open. For conversation say an answer then done.
+Type code in a single type command. After typing, look at the screen and confirm the text is correct before saying done; use detail or crop to read small text.
 Latest spoken instructions override earlier goals. Use the coordinate system supplied with the screen.
 For precise drawings use the shape tools. Use browser search URLs when the user requests a search on a named service. Never submit credentials or payments without confirmation.
 """
@@ -1167,6 +1168,7 @@ def _run_task(args, overlay, ctx):
     pending_nav = None  # host from a typed URL, verified on next Enter
     pending_detail = False  # model asked for a full-resolution frame
     pending_crop = None  # (x1, y1, x2, y2) physical pixels to zoom into
+    last_typed = None  # text of the last successful `type` (dup guard)
     voice_notes = []
     last_action = None
     blocked_repeats = 0
@@ -1280,6 +1282,14 @@ def _run_task(args, overlay, ctx):
                         break
                     if typed_in_turn and cmd.verb != "press":
                         break
+                    if cmd.verb == "type" and cmd.args.get("text") == last_typed:
+                        # Re-typing the exact same text never helps: the
+                        # model is guessing instead of looking. Make it
+                        # look at the screen and continue from there.
+                        raise InvalidReply(
+                            "you already typed this exact text — look at "
+                            "the screen and continue from there instead "
+                            "of re-typing it")
                     if guidance is not None and not guidance.empty():
                         ctx.release_held()
                         history.append("Paused remaining commands for new voice guidance.")
@@ -1367,6 +1377,10 @@ def _run_task(args, overlay, ctx):
                         break
                     else:
                         consecutive_errors = 0
+                        if cmd.verb == "type":
+                            last_typed = cmd.args.get("text")
+                        else:
+                            last_typed = None
                         if ctx.detail_request:
                             ctx.detail_request = False
                             pending_detail = True
