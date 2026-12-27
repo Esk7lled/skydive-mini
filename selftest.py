@@ -663,6 +663,111 @@ def test_gguf_lookup():
                 os.environ["USERPROFILE"] = old
 
 
+def test_classify_result():
+    """The agent loop's outcome contract: refusals are distinct from
+    generic errors, and only DONE:/FAIL: are terminal."""
+    import actions
+    assert actions.classify_result("DONE: opened Notepad") == "done"
+    assert actions.classify_result("FAIL: no such button") == "fail"
+    assert actions.classify_result("ERROR: refused by safety gate (delete)") == "refused"
+    assert actions.classify_result("ERROR: user refused the confirmation (counts as no)") == "refused"
+    assert actions.classify_result("ERROR performing click: boom") == "error"
+    assert actions.classify_result("ERROR: unknown key") == "error"
+    assert actions.classify_result("clicked (10, 20)") == "ok"
+    assert actions.classify_result("[dry-run] would perform: click 1 2") == "ok"
+    assert actions.classify_result("GUIDE: would click 1 2 (guide mode never acts)") == "ok"
+    assert actions.classify_result(None) == "ok"  # defensive: non-string
+
+
+def test_partial_stream_not_executed():
+    """An interrupted stream must not execute a truncated final line."""
+    import threading
+    import agent
+    from unittest.mock import Mock
+    from PIL import Image
+
+    def broken(*args):
+        yield "click 100 200\n", 1.0
+        yield "type \"trunc", 1.0  # partial line, no newline
+        raise RuntimeError("connection dropped")
+
+    model = Mock(stream_vision=broken)
+    yielded = []
+    try:
+        for cmd, _scale in agent._response(model, "task", Image.new("RGB", (320, 240)), 1, threading.Event()):
+            yielded.append(cmd.verb)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("interrupted stream should raise, not end cleanly")
+    assert yielded == ["click"], yielded  # only the complete line was yielded
+
+
+def test_invalid_reply_continues():
+    """An out-of-range coordinate raises InvalidReply; the task must
+    continue on the next step instead of crashing or stopping."""
+    from unittest.mock import patch, Mock
+    import threading
+    import agent
+    import actions
+    from PIL import Image
+
+    args = agent.make_args("test a task", headless=True, mode="background")
+    args.inference = "http"
+    args.model, args.planner_model, args.action_delay = "qwen3-vl-2b", "", 0
+    args.fps = 0
+    args.max_steps = 2
+    ctx = actions.Context(native=False)
+    overlay = Mock(stop_event=threading.Event())
+    frame = Image.new("RGB", (1280, 720))
+    replies = ["click 99999 99999\n", "done recovered"]
+    def stream(*unused):
+        yield replies.pop(0), 1.0
+    with patch.object(agent, "capture_screen", return_value=(frame, (0, 0))), \
+            patch.object(agent, "_foreground_id", return_value=1), \
+            patch.object(agent.VisionClient, "stream_vision", stream), \
+            patch.object(actions, "execute_command", return_value="DONE: recovered") as execute:
+        agent._run_task(args, overlay, ctx)
+    assert [call.args[0].verb for call in execute.call_args_list] == ["done"]
+    assert overlay.post_status.call_args.kwargs.get("severity") == "done"
+    assert not replies
+
+
+def test_stop_releases_held_keys():
+    """Stopping mid-response after a `hold` must release held keys
+    promptly, not only when run_agent's finally runs."""
+    from unittest.mock import patch, Mock
+    import threading
+    import agent
+    import actions
+    from PIL import Image
+
+    args = agent.make_args("test a task", headless=True, mode="background")
+    args.inference = "http"
+    args.model, args.planner_model, args.action_delay = "qwen3-vl-2b", "", 0
+    args.fps = 0
+    args.max_steps = 3
+    ctx = actions.Context(native=False)
+    stop = threading.Event()
+    overlay = Mock(stop_event=stop)
+    frame = Image.new("RGB", (1280, 720))
+    def stream(*unused):
+        yield "hold ctrl\n", 1.0
+        stop.set()  # user stops while the next command is in flight
+        yield "click 10 10\n", 1.0
+    def fake_execute(cmd, _ctx):
+        if cmd.verb == "hold":
+            _ctx._held_keys.add(0x11)  # VK_CONTROL
+            return "hold 'ctrl'"
+        return "clicked (10, 10)"
+    with patch.object(agent, "capture_screen", return_value=(frame, (0, 0))), \
+            patch.object(agent, "_foreground_id", return_value=1), \
+            patch.object(agent.VisionClient, "stream_vision", stream), \
+            patch.object(actions, "execute_command", side_effect=fake_execute):
+        agent._run_task(args, overlay, ctx)
+    assert not ctx._held_keys, "held keys must be released on stop"
+
+
 def run_all() -> int:
     print("Skydive-mini self-test (headless — no mic, no model)\n")
     for name, fn in [
@@ -688,6 +793,10 @@ def run_all() -> int:
         ("direct model backend", test_direct_backend),
         ("GGUF name lookup (incl. owner/repo)", test_gguf_lookup),
         ("mock agent end-to-end (dry run)", test_mock_e2e),
+        ("result classification", test_classify_result),
+        ("partial stream not executed", test_partial_stream_not_executed),
+        ("invalid reply continues", test_invalid_reply_continues),
+        ("stop releases held keys", test_stop_releases_held_keys),
     ]:
         _check(name, fn)
 

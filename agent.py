@@ -927,6 +927,7 @@ def _run_task(args, overlay, ctx):
                                    planner, guidance)) as stream:
                 for cmd, scale in stream:
                     if overlay.stop_event.is_set():
+                        ctx.release_held()
                         break
                     if typed_in_turn and cmd.verb != "press":
                         break
@@ -968,19 +969,24 @@ def _run_task(args, overlay, ctx):
                     result = typed_text.scrub(result)
                     print(f"     -> {result}")
                     history.append(result)
-                    if result.startswith("DONE:") or result.startswith("FAIL:"):
+                    outcome = actions.classify_result(result)
+                    if outcome in ("done", "fail"):
                         terminal = result
                         break
-                    if result.startswith("ERROR"):
+                    if outcome == "refused":
+                        # A safety refusal is a decision, not a transient
+                        # error: stop the task instead of retrying.
                         ctx.release_held()
-                        if "user refused" in result or "refused by safety gate" in result:
-                            terminal = "FAIL: Action declined. Stopped the task."
-                            break
+                        terminal = "FAIL: Action declined. Stopped the task."
+                        break
+                    if outcome == "error":
+                        ctx.release_held()
                         consecutive_errors += 1
                         overlay.post_status(result, severity="error")
                         if consecutive_errors >= 5:
                             print("[!] Too many consecutive errors; aborting.")
-                            overlay.post_status("FAIL: too many consecutive errors")
+                            terminal = "FAIL: too many consecutive errors"
+                            overlay.post_status(terminal, severity="error")
                         break
                     else:
                         consecutive_errors = 0
@@ -1005,7 +1011,8 @@ def _run_task(args, overlay, ctx):
             model_errors = 0
             consecutive_errors += 1
             if consecutive_errors >= 5:
-                overlay.post_status("FAIL: No usable next action. Stopped.", severity="error")
+                terminal = "FAIL: No usable next action. Stopped."
+                overlay.post_status(terminal, severity="error")
                 break
             history.append(f"ERROR: {exc}. Discarded remaining commands. "
                            "Check the new screen before continuing.")

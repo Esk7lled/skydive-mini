@@ -116,6 +116,31 @@ def execute_command(cmd: Command, ctx: Context) -> str:
         return f"ERROR performing {verb}: {e}"
 
 
+def classify_result(result: str) -> str:
+    """Classify an `execute_command` result string for the agent loop.
+
+    Returns one of: "done", "fail", "refused", "error", "ok".
+    Refusals (safety gate deny / user declined a confirmation) are a
+    distinct outcome from generic errors: the agent must stop the task
+    on a refusal, not retry it. Anything that is not DONE:/FAIL:/ERROR:
+    is treated as a successful action."""
+    if not isinstance(result, str):
+        return "ok"
+    if result.startswith("DONE:"):
+        return "done"
+    if result.startswith("FAIL:"):
+        return "fail"
+    if result.startswith("ERROR:") or result.startswith("ERROR "):
+        # Only the two refusal strings execute_command actually produces
+        # count as refusals; a dispatch error that merely mentions
+        # "refused" (e.g. "ERROR performing press: refused") is a
+        # retryable error, not a safety decision.
+        if "refused by safety gate" in result or "user refused" in result:
+            return "refused"
+        return "error"
+    return "ok"
+
+
 def _dispatch(verb: str, cmd: Command, ctx: Context) -> str:
     args = cmd.args
 
