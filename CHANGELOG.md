@@ -2,6 +2,55 @@
 
 All notable changes to Skydive-mini are documented here.
 
+## Unreleased — 12-hour reliability & intelligence pass (2026-12-27)
+
+### Added
+- **Task planning** — multi-part tasks are tracked as subgoals; an early
+  `done` is rejected once and a subgoal that fails 3 times ends the task
+  with an honest FAIL naming the subgoal.
+- **Outcome verification** — after `open`, the agent checks a new window
+  actually appeared; after typing a URL and pressing Enter, it checks the
+  foreground title. Unverified results are fed back to the model.
+- **Performance counters** — real capture / model / time-to-first-token /
+  execute timings in `agent.PERF`, shown in the new Diagnostics tab.
+- **8-tab main window** — Agent, Activity (privacy-preserving task
+  history), Models (capabilities + hardware), Voice, Memory, Diagnostics,
+  Settings, About.
+- **Blob states** — observing, acting, waiting (confirmation), paused,
+  error and offline, in addition to idle/listening/working/speaking.
+- **Win32 hierarchy probe** (`uia.py`, `"uia": true`, off by default) —
+  read-only window/control enumeration as supplementary prompt context.
+- **`capture_region`** — high-resolution sub-rectangle captures using the
+  same coordinate contract as full-monitor captures.
+- **Versioned memory store** — `{"version": 1, "aliases": …}` with legacy
+  flat-format migration, sensitive-target guard (card numbers, PINs,
+  credential keywords), and clear/export helpers.
+- **Benchmark battery** (`benchmark.py`) — scripted-model, dry-run
+  scenarios: instant commands, Paint circle, Paint house with scenery,
+  aim/typing/memory fixtures, plus real capture timing.
+
+### Fixed
+- Held keys are now released promptly when the user stops mid-response,
+  not only when the task ends.
+- Terminal FAIL status is now posted consistently when error exhaustion
+  ends a task.
+- Blob transcript no longer echoes the user's words (`You: …`) — it
+  shows only the assistant's replies.
+- Settings "Search drive" now scans known model stores via
+  `catalog.scan` instead of walking all of `C:\`.
+- Language picker is now English first, then alphabetical by English name.
+
+### Changed
+- Explicit result classification (`actions.classify_result`) distinguishes
+  safety refusals from retryable errors in the agent loop.
+- Voice and memory controls moved from Settings into single-source Voice
+  and Memory tabs.
+- README rewritten to match current behavior and verified defaults.
+
+### Tests
+- Self-test suite: 22 → **43 checks**, all passing (source and packaged
+  exe). `test_setup`: 7/7. Benchmark results in `TEST_REPORT.md`.
+
 ## [0.1.0] — Windows setup and signed updates
 
 - Six-screen setup with local language flags, microphone playback, voice controls, hardware-aware model discovery, verified downloads, provider settings and confirmation controls.
