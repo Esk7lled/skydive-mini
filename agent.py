@@ -432,6 +432,57 @@ def _wait_for_stability(stop, cap, overlay=None):
         previous = signature
 
 
+def _verify_window_appeared(before: set, timeout: float = 3.0) -> bool:
+    """True if a new visible titled window appeared within `timeout`.
+    Best-effort and deterministic (no model call). False means
+    *unverified*, not necessarily failed: the app may have opened into
+    an existing window."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            wins = wininput.list_visible_windows()
+        except Exception:  # noqa: BLE001
+            return False
+        if any(hwnd not in before for hwnd, _pid, _title in wins):
+            return True
+        time.sleep(0.15)
+    return False
+
+
+def _verify_navigation(host: str, timeout: float = 1.0) -> bool:
+    """True if the foreground window title mentions `host` within
+    `timeout`. Best-effort: browser titles vary, so False means
+    unverified, not failed."""
+    needle = host.lower()
+    if needle.startswith("www."):
+        needle = needle[4:]
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            title, _monitor = _foreground_window()
+        except Exception:  # noqa: BLE001
+            return False
+        if title and needle in title.lower():
+            return True
+        time.sleep(0.15)
+    return False
+
+
+_URL_RE = re.compile(r"https?://([^\s/\"']+)")
+_DOMAIN_RE = re.compile(
+    r"\b([a-z0-9-]+\.(?:com|org|net|io|ai|co|dev|edu|gov|uk|de|fr|se|no))\b",
+    re.IGNORECASE)
+
+
+def _nav_host_from_raw(raw: str):
+    """The host a `type` command is likely navigating to, or None."""
+    m = _URL_RE.search(raw or "")
+    if m:
+        return m.group(1).split(":")[0]
+    m = _DOMAIN_RE.search(raw or "")
+    return m.group(1) if m else None
+
+
 def log_crash(exc: BaseException, context: str = "") -> None:
     """Append a timestamped crash entry to %APPDATA%/skydive-mini/crash.log
     so problems can be diagnosed after the fact. Never raises."""
@@ -921,6 +972,7 @@ def _run_task(args, overlay, ctx):
         print(f"[i] Using model: {args.model} via {client.base_url}")
 
     live = not (args.mock or ctx.dry_run or ctx.guide)
+    pending_nav = None  # host from a typed URL, verified on next Enter
     voice_notes = []
     last_action = None
     blocked_repeats = 0
@@ -1017,6 +1069,13 @@ def _run_task(args, overlay, ctx):
                     label = _pretty_status([cmd.raw]) if cmd.verb != "type" else "Typing…"
                     overlay.post_status(label)
                     print(f"[{step:02d}] {label}")
+                    before_hwnds = None
+                    if live and cmd.verb == "open":
+                        try:
+                            before_hwnds = {w[0] for w in
+                                            wininput.list_visible_windows()}
+                        except Exception:  # noqa: BLE001
+                            before_hwnds = None
                     try:
                         if live and cmd.verb == "wait":
                             ms = cmd.args["ms"]
@@ -1070,6 +1129,28 @@ def _run_task(args, overlay, ctx):
                     else:
                         consecutive_errors = 0
                         plan.mark_progress(cmd.raw)
+                        if live and before_hwnds is not None \
+                                and not _verify_window_appeared(before_hwnds):
+                            history.append("Verification: no new window "
+                                           "appeared after open. The app may "
+                                           "have opened into an existing "
+                                           "window or failed to start — "
+                                           "check the screen before continuing.")
+                            overlay.post_status("Open unverified: no new "
+                                                "window appeared", severity="info")
+                        if live and cmd.verb == "type":
+                            pending_nav = _nav_host_from_raw(cmd.raw)
+                        elif live and cmd.verb == "press" and pending_nav:
+                            if not _verify_navigation(pending_nav):
+                                history.append(f"Verification: foreground "
+                                               f"title does not mention "
+                                               f"{pending_nav} after navigation. "
+                                               "Check the address bar before continuing.")
+                                overlay.post_status("Navigation unverified: "
+                                                    f"{pending_nav}", severity="info")
+                            pending_nav = None
+                        elif live:
+                            pending_nav = None
                         if live and cmd.verb in {"click", "double", "drag", "scroll",
                                                  "type", "press", "open", "move", "release", "wait"}:
                             last_action = cmd

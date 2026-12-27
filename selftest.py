@@ -834,6 +834,86 @@ def test_retry_budget():
     assert any("open youtube" in str(call) for call in overlay.post_status.call_args_list)
 
 
+def test_verify_window_appeared():
+    """Deterministic open verification: new window -> True; none -> False."""
+    from unittest.mock import patch
+    import agent
+    import wininput
+    with patch.object(wininput, "list_visible_windows",
+                      return_value=[(1, 100, "Notepad")]):
+        assert agent._verify_window_appeared({1}, timeout=0.3) is False
+        assert agent._verify_window_appeared(set(), timeout=0.3) is True
+    assert agent._nav_host_from_raw('type "https://www.example.com/x"') == "www.example.com"
+    assert agent._nav_host_from_raw('type "example.com"') == "example.com"
+    assert agent._nav_host_from_raw('type "hello world"') is None
+
+
+def test_open_unverified_feedback():
+    """Live open with no new window: feedback is posted, task continues."""
+    from unittest.mock import patch, Mock
+    import threading
+    import agent
+    import actions
+    from PIL import Image
+
+    # Task phrasing avoids the instant-command path so the model loop runs.
+    args = agent.make_args("launch the notepad application", headless=True,
+                           mode="background")
+    args.inference = "http"
+    args.model, args.planner_model, args.action_delay = "qwen3-vl-2b", "", 0
+    args.fps = 0
+    args.max_steps = 2
+    ctx = actions.Context(native=False)  # dry_run=False -> live
+    overlay = Mock(stop_event=threading.Event())
+    frame = Image.new("RGB", (1280, 720))
+    replies = ["open notepad\n", "done verified"]
+    def stream(*unused):
+        yield replies.pop(0), 1.0
+    with patch.object(agent, "capture_screen", return_value=(frame, (0, 0))), \
+            patch.object(agent, "_foreground_id", return_value=1), \
+            patch.object(agent.VisionClient, "stream_vision", stream), \
+            patch.object(actions, "execute_command", side_effect=[
+                "opened 'notepad'", "DONE: verified"]), \
+            patch.object(agent.wininput, "list_visible_windows", return_value=[]), \
+            patch.object(agent, "_verify_window_appeared", return_value=False):
+        agent._run_task(args, overlay, ctx)
+    assert any("Open unverified" in str(call)
+               for call in overlay.post_status.call_args_list)
+    assert overlay.post_status.call_args.kwargs.get("severity") == "done"
+
+
+def test_nav_unverified_feedback():
+    """Typing a URL then Enter with a mismatched foreground title posts
+    navigation-unverified feedback instead of claiming success."""
+    from unittest.mock import patch, Mock
+    import threading
+    import agent
+    import actions
+    from PIL import Image
+
+    args = agent.make_args("go to example.com", headless=True, mode="background")
+    args.inference = "http"
+    args.model, args.planner_model, args.action_delay = "qwen3-vl-2b", "", 0
+    args.fps = 0
+    args.max_steps = 2
+    ctx = actions.Context(native=False)
+    overlay = Mock(stop_event=threading.Event())
+    frame = Image.new("RGB", (1280, 720))
+    replies = ['type "example.com"\npress enter', "done ok"]
+    def stream(*unused):
+        yield replies.pop(0), 1.0
+    with patch.object(agent, "capture_screen", return_value=(frame, (0, 0))), \
+            patch.object(agent, "_foreground_id", return_value=1), \
+            patch.object(agent.VisionClient, "stream_vision", stream), \
+            patch.object(actions, "execute_command", side_effect=[
+                "typed [typed 11 chars: text]", "pressed 'enter'", "DONE: ok"]), \
+            patch.object(agent, "_foreground_window", return_value=("Untitled", 1)), \
+            patch.object(agent, "_verify_navigation", return_value=False):
+        agent._run_task(args, overlay, ctx)
+    assert any("Navigation unverified" in str(call)
+               for call in overlay.post_status.call_args_list)
+
+
 def run_all() -> int:
     print("Skydive-mini self-test (headless — no mic, no model)\n")
     for name, fn in [
@@ -865,6 +945,9 @@ def run_all() -> int:
         ("stop releases held keys", test_stop_releases_held_keys),
         ("planner subgoals", test_planner_subgoals),
         ("per-subgoal retry budget", test_retry_budget),
+        ("window-appeared verification", test_verify_window_appeared),
+        ("open unverified feedback", test_open_unverified_feedback),
+        ("navigation unverified feedback", test_nav_unverified_feedback),
     ]:
         _check(name, fn)
 
