@@ -1058,6 +1058,75 @@ def test_frame_hash_change_detection():
     assert (h1 ^ h2).bit_count() > 5
 
 
+def test_capability_flags():
+    """Capability flags come from verified metadata only: vision only
+    for VL-named models, local only with a GGUF, remote only with a URL."""
+    import catalog
+    vl = catalog.Model("qwen3-vl-2b", "Skydive", 1900000000, "GGUF",
+                       gguf="C:/models/qwen3-vl-2b.gguf")
+    caps = vl.capabilities()
+    assert caps["vision"] is True and caps["local"] is True
+    assert caps["remote"] is False and caps["streaming"] is True
+    assert caps["structured_output"] is False  # never assumed
+    plain = catalog.Model("qwen3-4b", "LM Studio", 0, "GGUF",
+                          gguf="C:/models/qwen3-4b.gguf")
+    assert plain.capabilities()["vision"] is False
+    api = catalog.Model("gpt-4o", "OpenAI", 0, "API",
+                        url="https://api.openai.com/v1")
+    assert api.capabilities()["remote"] is True
+    assert api.capabilities()["local"] is False
+
+
+def test_gpu_settings_reach_client():
+    """n_gpu_layers / main_gpu / n_ctx must reach the Llama constructor."""
+    import sys
+    import types
+    from unittest.mock import patch, Mock
+    from pathlib import Path
+    import localmodel
+
+    captured = {}
+    class FakeLlama:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+    fake_pkg = types.ModuleType("llama_cpp")
+    fake_pkg.Llama = FakeLlama
+    fake_fmt = types.ModuleType("llama_cpp.llama_chat_format")
+    fake_fmt.MTMDChatHandler = Mock(return_value=Mock())
+    fake_pkg.llama_chat_format = fake_fmt
+    client = localmodel.LocalModelClient("qwen3-vl-2b", n_gpu_layers=42,
+                                         n_ctx=4096, main_gpu=1)
+    with patch.dict(sys.modules, {"llama_cpp": fake_pkg,
+                                  "llama_cpp.llama_chat_format": fake_fmt}), \
+            patch.object(localmodel, "find_gguf",
+                         return_value=Path("C:/models/qwen3-vl-2b.gguf")), \
+            patch.object(localmodel, "find_mmproj", return_value=None):
+        client._ensure_loaded()
+    assert captured["n_gpu_layers"] == 42, captured
+    assert captured["n_ctx"] == 4096, captured
+    assert captured["main_gpu"] == 1, captured
+    assert captured["model_path"] == str(Path("C:/models/qwen3-vl-2b.gguf")), captured
+    client.unload()
+    assert client._llm is None and client._gguf_path is None
+
+
+def test_drive_search_uses_known_stores():
+    """The Settings drive search must go through catalog.scan, not walk
+    the whole drive."""
+    from unittest.mock import patch, Mock
+    import gui
+    import catalog
+    app = gui.Launcher(None)
+    fake = [catalog.Model("qwen3-vl-2b", "LM Studio", 1, "GGUF",
+                          gguf="C:/models/qwen3-vl-2b.gguf"),
+            catalog.Model("vision:latest", "Ollama", 1, "GGUF",
+                          url="http://localhost:11434/v1")]
+    with patch.object(catalog, "scan", return_value=fake) as scan:
+        app._search_models_worker()
+    scan.assert_called_once()
+    assert app._found_models == ["C:/models/qwen3-vl-2b.gguf"]
+
+
 def run_all() -> int:
     print("Skydive-mini self-test (headless — no mic, no model)\n")
     for name, fn in [
@@ -1098,6 +1167,9 @@ def run_all() -> int:
         ("Win32 hierarchy probe", test_uia_probe),
         ("performance counters", test_perf_counters),
         ("frame-hash change detection", test_frame_hash_change_detection),
+        ("model capability flags", test_capability_flags),
+        ("GPU settings reach Llama", test_gpu_settings_reach_client),
+        ("drive search uses known stores", test_drive_search_uses_known_stores),
     ]:
         _check(name, fn)
 

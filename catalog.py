@@ -36,6 +36,21 @@ class Model:
                     gguf=self.gguf, base_url=self.url or "http://localhost:1234/v1",
                     api_format="openai")
 
+    def capabilities(self):
+        """Honest capability flags from verified metadata only.
+
+        Vision is inferred from the model name (same heuristic as
+        `agent.resolve_model`); anything not positively identified is
+        reported as unknown/False rather than assumed. Streaming is
+        supported by both clients (VisionClient and LocalModelClient).
+        Local means a GGUF file is present; remote means an API URL."""
+        low = self.name.lower()
+        vision = any(token in low for token in
+                     ("vl", "vision", "4v", "internvl", "ovis", "llava"))
+        return {"text": True, "vision": vision, "streaming": True,
+                "local": bool(self.gguf), "remote": bool(self.url),
+                "structured_output": False}  # not verified for any model
+
 
 def model_dir():
     return Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Skydive Mini" / "Models"

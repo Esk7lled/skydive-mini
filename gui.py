@@ -735,28 +735,23 @@ class Launcher:
         threading.Thread(target=self._search_models_worker, daemon=True).start()
 
     def _search_models_worker(self) -> None:
-        import os
-        import time
-        exts = (".gguf", ".ggml", ".safetensors")
-        skip = {"windows", "$recycle.bin", "system volume information",
-                "windowsapps", "node_modules"}
-        found = []
-        t0 = time.monotonic()
+        # Known model stores only (LM Studio, Ollama, Hugging Face,
+        # GPT4All, llama.cpp) via catalog.scan — never a full-drive walk.
+        import catalog
+        import threading
+        stop = threading.Event()
+        self._scan_stop = stop
         try:
-            for root_dir, dirs, files in os.walk("C:\\", topdown=True):
-                if time.monotonic() - t0 > 60 or len(found) >= 300:
-                    break
-                dirs[:] = [d for d in dirs
-                           if d.lower() not in skip and not d.startswith(".")]
-                for f in files:
-                    if f.lower().endswith(exts):
-                        found.append(os.path.join(root_dir, f))
-                        if len(found) >= 300:
-                            break
-        except Exception:  # noqa: BLE001
-            pass
-        self._found_models = found
-        self.post_status(f"🔍 found {len(found)} model file(s) on the drive")
+            found_models = catalog.scan(stop, lambda *_: None)
+        except catalog.Cancelled:
+            self.post_status("🔍 drive search cancelled")
+            return
+        except Exception as exc:  # noqa: BLE001
+            self.post_status(f"🔍 drive search failed: {exc}", "error")
+            return
+        self._found_models = [m.gguf for m in found_models if m.gguf]
+        self.post_status(f"🔍 found {len(self._found_models)} local model "
+                         f"file(s) in known model stores")
         if self._root is not None:
             self._root.after(0, self._refresh_model_list_if_open)
 

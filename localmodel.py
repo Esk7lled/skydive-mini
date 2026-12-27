@@ -166,6 +166,14 @@ class LocalModelClient:
     def gguf_path(self) -> Path | None:
         return self._gguf_path
 
+    def unload(self) -> None:
+        """Release the loaded model so a second large model can be loaded
+        without exhausting RAM/VRAM. Safe to call when nothing is loaded."""
+        with self._lock:
+            self._llm = None
+            self._handler = None
+            self._gguf_path = None
+
     # ---- generation ---------------------------------------------------------
 
     def _messages(self, system: str, user_text: str, img: Image.Image):

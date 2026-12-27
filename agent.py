@@ -1299,6 +1299,16 @@ def _run_task(args, overlay, ctx):
         if not adaptive and time.perf_counter() - t_decide < 2.0 and not screen_changed:
             overlay.stop_event.wait(args.action_delay)
 
+    # Release in-process models so a second large model (or the next
+    # task's) can load without exhausting memory. HTTP clients hold no
+    # weights, so unload() is a no-op for them.
+    for _client in (client, planner):
+        unload = getattr(_client, "unload", None)
+        if callable(unload):
+            try:
+                unload()
+            except Exception:  # noqa: BLE001 - cleanup is best-effort
+                pass
     if overlay.stop_event.is_set():
         print("\n[i] Stopped by user.")
     elif step >= args.max_steps and not terminal:
