@@ -1010,6 +1010,54 @@ def test_uia_probe():
         assert uia.list_controls(999) == []  # unknown parent: no children, no crash
 
 
+def test_perf_counters():
+    """The loop records real capture/model/TTFT/execute timings and
+    perf_snapshot() returns an independent copy."""
+    from unittest.mock import patch, Mock
+    import threading
+    import agent
+    import actions
+    from PIL import Image
+
+    args = agent.make_args("test a task", headless=True, mode="background")
+    args.inference = "http"
+    args.model, args.planner_model, args.action_delay = "qwen3-vl-2b", "", 0
+    args.fps = 0
+    args.max_steps = 1
+    ctx = actions.Context(native=False)
+    overlay = Mock(stop_event=threading.Event())
+    frame = Image.new("RGB", (1280, 720))
+    def stream(*unused):
+        yield "done measured\n", 1.0
+    with patch.object(agent, "capture_screen", return_value=(frame, (0, 0))), \
+            patch.object(agent, "_foreground_id", return_value=1), \
+            patch.object(agent.VisionClient, "stream_vision", stream), \
+            patch.object(actions, "execute_command", return_value="DONE: measured"):
+        agent._run_task(args, overlay, ctx)
+    snap = agent.perf_snapshot()
+    assert snap["steps"] == 1 and snap["model_calls"] == 1, snap
+    assert isinstance(snap["last_capture_ms"], float), snap
+    assert isinstance(snap["last_model_ms"], float), snap
+    assert isinstance(snap["last_ttft_ms"], float), snap
+    assert isinstance(snap["last_execute_ms"], float), snap
+    assert snap["last_frame_hash"], snap
+    snap["steps"] = 999
+    assert agent.PERF["steps"] == 1  # snapshot is a copy
+
+
+def test_frame_hash_change_detection():
+    """Identical frames hash identically; a large change flips the hash
+    enough for the loop's >5-bit screen-changed test."""
+    from PIL import Image, ImageDraw
+    import agent
+    plain = Image.new("RGB", (1280, 720), "white")
+    assert agent._frame_hash(plain) == agent._frame_hash(plain.copy())
+    changed = plain.copy()
+    ImageDraw.Draw(changed).rectangle((100, 100, 900, 500), fill="black")
+    h1, h2 = int(agent._frame_hash(plain), 16), int(agent._frame_hash(changed), 16)
+    assert (h1 ^ h2).bit_count() > 5
+
+
 def run_all() -> int:
     print("Skydive-mini self-test (headless — no mic, no model)\n")
     for name, fn in [
@@ -1048,6 +1096,8 @@ def run_all() -> int:
         ("pixel-space coordinate mode", test_coordinate_pixels_mode),
         ("capture_region contract", test_capture_region_contract),
         ("Win32 hierarchy probe", test_uia_probe),
+        ("performance counters", test_perf_counters),
+        ("frame-hash change detection", test_frame_hash_change_detection),
     ]:
         _check(name, fn)
 

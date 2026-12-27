@@ -369,6 +369,24 @@ def capture_region(x: int, y: int, w: int, h: int, max_width: int = 0):
     return img, (x, y)
 
 
+# Lightweight performance counters for the Diagnostics tab. Updated by
+# _run_task with real perf_counter measurements only — never estimated.
+PERF: dict = {}
+
+
+def perf_snapshot() -> dict:
+    """A copy of the current performance counters (safe to read from the
+    GUI thread)."""
+    return dict(PERF)
+
+
+def _perf_reset() -> None:
+    PERF.clear()
+    PERF.update(last_capture_ms=None, last_model_ms=None, last_ttft_ms=None,
+                last_execute_ms=None, last_frame_hash="", steps=0,
+                model_calls=0, screen_changes=0)
+
+
 def _frame_hash(img) -> str:
     """Perceptual fingerprint of a frame using a 32x32 difference hash
     (dHash): each pixel is compared with its right neighbour, giving 32x31
@@ -933,6 +951,7 @@ def run_agent(args, overlay) -> None:
 
 def _run_task(args, overlay, ctx):
     task = args.task
+    _perf_reset()
     plan = TaskPlan(task)
     history: list = []
     step = 0
@@ -1017,20 +1036,28 @@ def _run_task(args, overlay, ctx):
 
         # 1. Perceive
         focused = _foreground_id() if live else None
+        _t_capture = time.perf_counter()
         if args.mock:
             img, origin = Image.new("RGB", (640, 360)), (0, 0)
         else:
             img, origin = capture_screen(args.max_image_width)
+        PERF["last_capture_ms"] = round((time.perf_counter() - _t_capture) * 1000, 1)
         last_frame_at = time.monotonic()
         screen_size = img.info.get("screen_size", img.size)
         _mask_overlay(img, origin, overlay)
         cur_hash = _frame_hash(img)
+        PERF["last_frame_hash"] = cur_hash
+        PERF["steps"] = step
         screen_changed = bool(prev_hash and cur_hash and
                               (int(cur_hash, 16) ^ int(prev_hash, 16)).bit_count() > 5)
+        if screen_changed:
+            PERF["screen_changes"] += 1
         prev_hash = cur_hash
 
-        # 2. Decide
-        t_decide = time.monotonic()
+        # 2. Decide (perf_counter: the PERF counters below use the same clock)
+        t_decide = time.perf_counter()
+        PERF["model_calls"] += 1
+        _first_cmd = True
         user_text = ""
         if not args.mock:
             # Dimensions of the image the model actually sees (possibly
@@ -1068,6 +1095,10 @@ def _run_task(args, overlay, ctx):
             with closing(_response(client, user_text, img, step, overlay.stop_event,
                                    planner, guidance)) as stream:
                 for cmd, scale in stream:
+                    if _first_cmd:
+                        PERF["last_ttft_ms"] = round(
+                            (time.perf_counter() - t_decide) * 1000, 1)
+                        _first_cmd = False
                     if overlay.stop_event.is_set():
                         ctx.release_held()
                         break
@@ -1112,7 +1143,10 @@ def _run_task(args, overlay, ctx):
                                 break
                             result = f"waited {ms}ms"
                         else:
+                            _t_exec = time.perf_counter()
                             result = actions.execute_command(cmd, ctx)
+                            PERF["last_execute_ms"] = round(
+                                (time.perf_counter() - _t_exec) * 1000, 1)
                     except Exception as e:  # noqa: BLE001
                         result = f"ERROR: {e}"
                     result = typed_text.scrub(result)
@@ -1191,6 +1225,8 @@ def _run_task(args, overlay, ctx):
                             typed_in_turn = cmd.verb == "type"
                             if cmd.verb not in ("move", "type") and not ctx._held_keys:
                                 break
+            PERF["last_model_ms"] = round(
+                (time.perf_counter() - t_decide) * 1000, 1)
             model_errors = 0
         except NewGuidance:
             ctx.release_held()
@@ -1260,7 +1296,7 @@ def _run_task(args, overlay, ctx):
             break
 
         # Compatibility mode retains the previous inter-response delay.
-        if not adaptive and time.monotonic() - t_decide < 2.0 and not screen_changed:
+        if not adaptive and time.perf_counter() - t_decide < 2.0 and not screen_changed:
             overlay.stop_event.wait(args.action_delay)
 
     if overlay.stop_event.is_set():
