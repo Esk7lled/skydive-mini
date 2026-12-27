@@ -1141,6 +1141,51 @@ def test_blob_shows_only_reply():
     assert app._utterances.get_nowait() == "open notepad"
 
 
+def test_memory_store():
+    """Versioned memory store: round-trip, legacy migration, sensitive
+    targets refused, clear-all restores built-ins, export is versioned."""
+    import json
+    import tempfile
+    from pathlib import Path
+    from unittest.mock import patch
+    import actions
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "learned_aliases.json"
+        saved_learned, saved_aliases = dict(actions._LEARNED), dict(actions._APP_ALIASES)
+        try:
+            actions._LEARNED.clear()
+            with patch.object(actions, "_learned_path", return_value=path):
+                assert actions.add_learned_alias("my mail", "https://mail.example.com")
+                assert actions.add_learned_alias("youtube", "https://www.youtube.com")
+                data = json.loads(path.read_text())
+                assert data["version"] == actions.MEMORY_VERSION, data
+                assert data["aliases"]["my mail"] == "https://mail.example.com"
+                # Sensitive targets are refused and never stored.
+                assert not actions.add_learned_alias("card", "4111111111111111")
+                assert not actions.add_learned_alias("pin", "1234")
+                assert not actions.add_learned_alias("pw", "my password is hunter2")
+                assert "card" not in actions.learned_aliases()
+                # Reload from disk (simulated restart).
+                assert actions._load_learned()["my mail"] == "https://mail.example.com"
+                # Legacy flat format migrates on load.
+                path.write_text(json.dumps({"old name": "https://old.example"}))
+                assert actions._load_learned() == {"old name": "https://old.example"}
+                # Export writes the versioned format.
+                out = Path(tmp) / "export.json"
+                actions.export_learned_aliases(out)
+                assert json.loads(out.read_text())["version"] == actions.MEMORY_VERSION
+                # Clear-all restores the built-in youtube mapping.
+                actions.clear_learned_aliases()
+                assert actions.learned_aliases() == {}
+                assert actions._APP_ALIASES["youtube"] == saved_aliases["youtube"]
+        finally:
+            actions._LEARNED.clear()
+            actions._LEARNED.update(saved_learned)
+            actions._APP_ALIASES.clear()
+            actions._APP_ALIASES.update(saved_aliases)
+
+
 def run_all() -> int:
     print("Skydive-mini self-test (headless — no mic, no model)\n")
     for name, fn in [
@@ -1185,6 +1230,7 @@ def run_all() -> int:
         ("GPU settings reach Llama", test_gpu_settings_reach_client),
         ("drive search uses known stores", test_drive_search_uses_known_stores),
         ("blob shows only the reply", test_blob_shows_only_reply),
+        ("versioned memory store", test_memory_store),
     ]:
         _check(name, fn)
 

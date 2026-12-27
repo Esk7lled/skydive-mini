@@ -652,8 +652,7 @@ class Launcher:
         if not path:
             return
         try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(actions.learned_aliases(), f, indent=2, sort_keys=True)
+            actions.export_learned_aliases(path)
         except OSError as exc:
             self.post_status(f"Export failed: {exc}", "error")
             return
@@ -666,8 +665,7 @@ class Launcher:
                            "Forget every taught name? Settings are not affected.",
                            parent=self._root):
             return
-        for name in list(actions.learned_aliases()):
-            actions.remove_learned_alias(name)
+        actions.clear_learned_aliases()
         self._refresh_learned_list()
         self.post_status("All taught names forgotten", "success")
 
@@ -1130,7 +1128,10 @@ class Launcher:
         if not name or not target:
             self.post_status("Fill in both a name and a target", "error")
             return
-        actions.add_learned_alias(name, target)
+        if not actions.add_learned_alias(name, target):
+            self.post_status("Refused: that looks like a secret or code — "
+                             "memory never stores credentials.", "error")
+            return
         self._teach_name.delete(0, "end")
         self._teach_target.delete(0, "end")
         self._refresh_learned_list()

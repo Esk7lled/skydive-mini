@@ -594,9 +594,17 @@ def _learned_path() -> Path:
     return preferences.directory() / "learned_aliases.json"
 
 
+MEMORY_VERSION = 1
+
+
 def _load_learned() -> dict:
+    """Load taught aliases. Accepts the current versioned format
+    ({"version": 1, "aliases": {...}}) and migrates the legacy flat
+    {"name": "target"} format. Best-effort: corrupt files yield {}."""
     try:
         data = json.loads(_learned_path().read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("aliases"), dict):
+            data = data["aliases"]
         return {str(k).lower(): str(v) for k, v in data.items()}
     except Exception:  # noqa: BLE001 - best-effort
         return {}
@@ -625,9 +633,28 @@ def atomic_write_json(path, obj) -> None:
 
 def _save_learned(learned: dict) -> None:
     try:
-        atomic_write_json(_learned_path(), learned)
+        atomic_write_json(_learned_path(),
+                          {"version": MEMORY_VERSION, "aliases": learned})
     except Exception:  # noqa: BLE001 - best-effort
         pass
+
+
+def _sensitive_target(target: str) -> bool:
+    """Heuristic guard: never store secrets as taught names. Detects
+    card numbers (Luhn), pure-digit codes (PINs/auth codes) and targets
+    that name a credential. This is a guardrail, not a guarantee."""
+    t = (target or "").strip()
+    if not t:
+        return True
+    if typed_text.kind_of(t) in ("card number", "payment", "credential",
+                                 "password"):
+        return True
+    if t.isdigit() and 4 <= len(t) <= 8:
+        return True
+    low = t.lower()
+    return any(word in low for word in
+               ("password", "passwd", "secret", "api key", "auth code",
+                "verification code", "pin code"))
 
 
 _LEARNED = _load_learned()
@@ -654,14 +681,29 @@ def learned_aliases() -> dict:
     return dict(_LEARNED)
 
 
-def add_learned_alias(name: str, target: str) -> None:
+def add_learned_alias(name: str, target: str) -> bool:
+    """Store a taught name. Returns False (and stores nothing) for empty
+    or sensitive-looking targets."""
     name = (name or "").strip().lower()
     target = (target or "").strip()
-    if not name or not target:
-        return
+    if not name or _sensitive_target(target):
+        return False
     _LEARNED[name] = target
     _APP_ALIASES[name] = target
     _save_learned(_LEARNED)
+    return True
+
+
+def clear_learned_aliases() -> None:
+    """Forget every taught name and restore built-in mappings."""
+    for name in list(_LEARNED):
+        remove_learned_alias(name)
+
+
+def export_learned_aliases(path) -> None:
+    """Write the versioned memory store to `path` (atomic)."""
+    atomic_write_json(path, {"version": MEMORY_VERSION,
+                             "aliases": dict(_LEARNED)})
 
 
 def remove_learned_alias(name: str) -> None:
