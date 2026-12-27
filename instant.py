@@ -90,6 +90,23 @@ def _scroll_lines(direction: int, notches: float) -> int:
     return direction * int(round(notches * 3))
 
 
+def _open_name(low: str):
+    """The name in a bare `open <name>` utterance, or None. Shared by
+    `match` and `open_name` so both agree on what counts as an open."""
+    m = _OPEN.match(low)
+    if m and not _TASKY.search(m.group(1)):
+        return m.group(1).strip()
+    return None
+
+
+def open_name(text: str):
+    """The name if `text` is a bare `open <name>` command, else None.
+    Used by the agent to route opens through the model (keyboard search)
+    first, keeping the instant alias-open as a fallback."""
+    s = (text or "").strip().strip(".!")
+    return _open_name(s.lower()) if s else None
+
+
 def match(text: str, *, last_scroll: "tuple[float, int] | None" = None,
           frame_h: int = 1080) -> "list[str] | None":
     """The instant command `text` asks for as command lines, or None (send
@@ -177,9 +194,9 @@ def match(text: str, *, last_scroll: "tuple[float, int] | None" = None,
             return [f"type {quote(body)}"]
 
     # --- open <app> ---
-    m = _OPEN.match(low)
-    if m and not _TASKY.search(m.group(1)):
-        return [f'open "{m.group(1).strip()}"']
+    name = _open_name(low)
+    if name:
+        return [f'open "{name}"']
 
     # --- again: repeat the last scroll within 15 s ---
     if _REPEAT.match(low) and last_scroll:

@@ -972,9 +972,14 @@ def _run_task(args, overlay, ctx):
     print(f"[i] Task: {task}")
     print("[i] Press ESC twice (or click STOP) to abort.\n")
 
+    # Bare `open <name>` tasks go through the model first: it searches
+    # with the keyboard (Win key, type, Enter) and uses the mouse. The
+    # instant alias-open is only a fallback if that fails.
+    pending_open_fallback = None if args.mock else instant.open_name(task)
     # Instant commands: a task like "scroll down" or "next tab" runs locally
     # without touching the model at all.
-    if not args.mock and run_instant_task(task, ctx, overlay, speak=getattr(args, "speak", False)):
+    if not args.mock and pending_open_fallback is None and \
+            run_instant_task(task, ctx, overlay, speak=getattr(args, "speak", False)):
         return
 
     client = None
@@ -1015,6 +1020,7 @@ def _run_task(args, overlay, ctx):
         print(f"[i] Using model: {args.model} via {client.base_url}")
 
     live = not (args.mock or ctx.dry_run or ctx.guide)
+    open_executed_ok = False  # model used `open` successfully this task
     pending_nav = None  # host from a typed URL, verified on next Enter
     voice_notes = []
     last_action = None
@@ -1066,7 +1072,13 @@ def _run_task(args, overlay, ctx):
                       if args.max_image_width else img.width)
             sent_h = max(1, round(img.height * sent_w / img.width))
             limits = _coordinate_prompt(normalized, sent_w, sent_h)
-            user_text = (f"TASK: {task}{_multi_part_note(task)}\n\n{limits}\n\n"
+            user_text = (f"TASK: {task}{_multi_part_note(task)}"
+                         + ((f"\n\nTo open it, search with the keyboard: "
+                             "press win, type the name, wait, press enter. "
+                             "Only use the `open` command if the search "
+                             "does not find it.")
+                            if pending_open_fallback else "")
+                         + f"\n\n{limits}\n\n"
                          + ("This is the initial screen.\n\n" if step == 1 else
                             "SCREEN CHANGED since your last action — react "
                             "to what is new on screen.\n\n"
@@ -1191,6 +1203,8 @@ def _run_task(args, overlay, ctx):
                         break
                     else:
                         consecutive_errors = 0
+                        if cmd.verb == "open":
+                            open_executed_ok = True
                         plan.mark_progress(cmd.raw)
                         if live and before_hwnds is not None \
                                 and not _verify_window_appeared(before_hwnds):
@@ -1298,6 +1312,30 @@ def _run_task(args, overlay, ctx):
         # Compatibility mode retains the previous inter-response delay.
         if not adaptive and time.perf_counter() - t_decide < 2.0 and not screen_changed:
             overlay.stop_event.wait(args.action_delay)
+
+    # Fallback for bare `open` tasks: the model-driven keyboard search
+    # failed (FAIL or step limit) and the model never used `open`
+    # successfully. Try the instant alias-open once, through the same
+    # safety gate. Never on user stop, success, dry-run or guide mode.
+    if (pending_open_fallback and live and not open_executed_ok
+            and not overlay.stop_event.is_set()
+            and not (terminal and terminal.startswith("DONE:"))):
+        lines = instant.match(task)
+        if lines:
+            parsed = cmd_mod.parse_line(lines[0])
+            if isinstance(parsed, cmd_mod.Command):
+                try:
+                    result = typed_text.scrub(actions.execute_command(parsed, ctx))
+                except Exception as exc:  # noqa: BLE001
+                    result = f"ERROR: {exc}"
+                if actions.classify_result(result) == "ok":
+                    overlay.post_status(
+                        f"Opened {pending_open_fallback} (fallback)",
+                        severity="done")
+                else:
+                    overlay.post_status(
+                        f"FAIL: could not open {pending_open_fallback}: {result}",
+                        severity="error")
 
     # Release in-process models so a second large model (or the next
     # task's) can load without exhausting memory. HTTP clients hold no

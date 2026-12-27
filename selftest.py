@@ -1232,6 +1232,124 @@ def test_greeting_does_not_start_agent():
     assert app._status_q.get_nowait()[0].startswith(("Hello", "Hi", "Hey"))
 
 
+def test_open_name():
+    """Only bare `open <name>` utterances count as open tasks."""
+    import instant
+    assert instant.open_name("open notepad") == "notepad"
+    assert instant.open_name("Open YouTube") == "youtube"
+    assert instant.open_name("open microsoft paint") == "microsoft paint"
+    assert instant.open_name("open notepad and type hello") is None
+    assert instant.open_name("scroll down") is None
+    assert instant.open_name("open") is None
+    assert instant.open_name("") is None
+    # match() and open_name() agree on what an open is.
+    assert instant.match("open notepad") == ['open "notepad"']
+
+
+def _open_task_args(task, max_steps=3):
+    import agent
+    args = agent.make_args(task, headless=True, mode="background")
+    args.inference = "http"
+    args.model, args.planner_model, args.action_delay = "qwen3-vl-2b", "", 0
+    args.fps = 0
+    args.max_steps = max_steps
+    return args
+
+
+def test_open_uses_model_first_then_fallback():
+    """A bare `open` skips the instant path; if the model fails, the
+    instant alias-open runs once as a fallback."""
+    from unittest.mock import patch, Mock
+    import threading
+    import agent
+    import actions
+    from PIL import Image
+
+    args = _open_task_args("open notepad")
+    ctx = actions.Context(native=False)  # live (not dry-run)
+    overlay = Mock(stop_event=threading.Event())
+    frame = Image.new("RGB", (1280, 720))
+    def stream(*unused):
+        yield "fail not found\n", 1.0
+    with patch.object(agent, "run_instant_task", return_value=True) as instant_run, \
+            patch.object(agent, "capture_screen", return_value=(frame, (0, 0))), \
+            patch.object(agent, "_foreground_id", return_value=1), \
+            patch.object(agent.VisionClient, "stream_vision", stream), \
+            patch.object(actions, "execute_command",
+                         side_effect=["FAIL: not found", "opened 'notepad'"]) as execute:
+        agent._run_task(args, overlay, ctx)
+    instant_run.assert_not_called()  # model first, not instant
+    assert [call.args[0].verb for call in execute.call_args_list] == ["fail", "open"]
+    assert any("fallback" in str(call) for call in overlay.post_status.call_args_list)
+
+
+def test_open_no_fallback_on_done():
+    """A successful model-driven open never triggers the fallback."""
+    from unittest.mock import patch, Mock
+    import threading
+    import agent
+    import actions
+    from PIL import Image
+
+    args = _open_task_args("open notepad")
+    ctx = actions.Context(native=False)
+    overlay = Mock(stop_event=threading.Event())
+    frame = Image.new("RGB", (1280, 720))
+    replies = ["done opened", "done opened"]
+    def stream(*unused):
+        yield replies.pop(0), 1.0
+    with patch.object(agent, "run_instant_task", return_value=True) as instant_run, \
+            patch.object(agent, "capture_screen", return_value=(frame, (0, 0))), \
+            patch.object(agent, "_foreground_id", return_value=1), \
+            patch.object(agent.VisionClient, "stream_vision", stream), \
+            patch.object(actions, "execute_command", return_value="DONE: opened") as execute:
+        agent._run_task(args, overlay, ctx)
+    instant_run.assert_not_called()
+    assert execute.call_count == 1
+
+
+def test_open_no_fallback_when_model_used_open():
+    """If the model itself used `open` successfully, no fallback runs."""
+    from unittest.mock import patch, Mock
+    import threading
+    import agent
+    import actions
+    from PIL import Image
+
+    args = _open_task_args("open notepad", max_steps=3)
+    ctx = actions.Context(native=False)
+    overlay = Mock(stop_event=threading.Event())
+    frame = Image.new("RGB", (1280, 720))
+    replies = ["open notepad\n", "done opened"]
+    def stream(*unused):
+        yield replies.pop(0), 1.0
+    with patch.object(agent, "run_instant_task", return_value=True) as instant_run, \
+            patch.object(agent, "capture_screen", return_value=(frame, (0, 0))), \
+            patch.object(agent, "_foreground_id", return_value=1), \
+            patch.object(agent.VisionClient, "stream_vision", stream), \
+            patch.object(actions, "execute_command",
+                         side_effect=["opened 'notepad'", "DONE: opened"]) as execute:
+        agent._run_task(args, overlay, ctx)
+    instant_run.assert_not_called()
+    assert [call.args[0].verb for call in execute.call_args_list] == ["open", "done"]
+
+
+def test_non_open_instant_still_fast():
+    """Non-open instant commands still bypass the model entirely."""
+    from unittest.mock import patch, Mock
+    import threading
+    import agent
+    import actions
+    args = _open_task_args("scroll down")
+    ctx = actions.Context(native=False)
+    overlay = Mock(stop_event=threading.Event())
+    with patch.object(agent, "run_instant_task", return_value=True) as instant_run, \
+            patch.object(agent, "make_client") as make_client:
+        agent._run_task(args, overlay, ctx)
+    instant_run.assert_called_once()
+    make_client.assert_not_called()
+
+
 def run_all() -> int:
     print("Skydive-mini self-test (headless — no mic, no model)\n")
     for name, fn in [
@@ -1280,6 +1398,11 @@ def run_all() -> int:
         ("language picker order", test_language_order),
         ("conversational fast-path", test_converse),
         ("greeting does not start agent", test_greeting_does_not_start_agent),
+        ("open_name detection", test_open_name),
+        ("open uses model first, then fallback", test_open_uses_model_first_then_fallback),
+        ("open no fallback on done", test_open_no_fallback_on_done),
+        ("open no fallback when model used open", test_open_no_fallback_when_model_used_open),
+        ("non-open instant still fast", test_non_open_instant_still_fast),
     ]:
         _check(name, fn)
 
