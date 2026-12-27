@@ -949,31 +949,31 @@ def run_agent(args, overlay) -> None:
         esc.close()
 
 
-def _open_by_search(name: str, ctx, overlay) -> bool:
-    """Open an app by keyboard search: Win key, type the name, Enter.
-    Deterministic — does not depend on the model continuing a multi-step
-    chain across re-observations. Returns True only if a new window
-    appeared (verified), so callers can fall back to the instant
-    alias-open when the search finds nothing."""
-    try:
-        before = {w[0] for w in wininput.list_visible_windows()}
-    except Exception:  # noqa: BLE001
-        before = set()
-    sequence = [f"press win", "wait 600", f'type {cmd_mod.quote(name)}',
-                "wait 600", "press enter"]
-    for line in sequence:
-        if overlay.stop_event.is_set():
-            return False
-        cmd = cmd_mod.parse_line(line)
-        if not isinstance(cmd, cmd_mod.Command):
-            return False
-        try:
-            result = actions.execute_command(cmd, ctx)
-        except Exception:  # noqa: BLE001
-            return False
-        if actions.classify_result(result) in ("error", "refused"):
-            return False
-    return _verify_window_appeared(before, timeout=3.0)
+class _Peekable:
+    """One-item lookahead over a command stream, so the loop can tell
+    whether the next command is a mouse action (re-observe first) or
+    part of a keyboard chain (keep going without a stale screenshot)."""
+
+    def __init__(self, iterable):
+        self._it = iter(iterable)
+        self._pending = None
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._pending is not None:
+            item, self._pending = self._pending, None
+            return item
+        return next(self._it)
+
+    def peek(self):
+        if self._pending is None:
+            try:
+                self._pending = next(self._it)
+            except StopIteration:
+                return None
+        return self._pending
 
 
 def _run_task(args, overlay, ctx):
@@ -1000,38 +1000,21 @@ def _run_task(args, overlay, ctx):
     print("[i] Press ESC twice (or click STOP) to abort.\n")
 
     live = not (args.mock or ctx.dry_run or ctx.guide)
-    # Bare `open <name>` tasks: search with the keyboard first (Win key,
-    # type, Enter) and verify a window appeared. Only if the search
-    # finds nothing does the instant alias-open run. Non-bare opens and
-    # dry-run/guide/mock keep the model-loop path below.
-    open_search_name = None if args.mock else instant.open_name(task)
-    if open_search_name and live:
-        if _open_by_search(open_search_name, ctx, overlay):
-            overlay.post_status(
-                f"DONE: opened {open_search_name} (keyboard search)",
-                severity="done")
-            return
-        lines = instant.match(task)
-        if lines:
-            parsed = cmd_mod.parse_line(lines[0])
-            if isinstance(parsed, cmd_mod.Command):
-                try:
-                    result = typed_text.scrub(
-                        actions.execute_command(parsed, ctx))
-                except Exception as exc:  # noqa: BLE001
-                    result = f"ERROR: {exc}"
-                if actions.classify_result(result) == "ok":
-                    overlay.post_status(
-                        f"Opened {open_search_name} (fallback)",
-                        severity="done")
-                else:
-                    overlay.post_status(
-                        f"FAIL: could not open {open_search_name}: {result}",
-                        severity="error")
-        return
+    # Bare `open <name>` tasks go through the model first: it searches
+    # with the keyboard (Win key, type, Enter) and uses the mouse. The
+    # instant alias-open is only a fallback, run after the model loop
+    # if no new window appeared. Non-bare opens keep the model loop too.
+    pending_open_fallback = None if args.mock else instant.open_name(task)
+    open_before = None
+    if pending_open_fallback and live:
+        try:
+            open_before = {w[0] for w in wininput.list_visible_windows()}
+        except Exception:  # noqa: BLE001
+            open_before = None
     # Instant commands: a task like "scroll down" or "next tab" runs locally
     # without touching the model at all.
-    if not args.mock and run_instant_task(task, ctx, overlay, speak=getattr(args, "speak", False)):
+    if not args.mock and pending_open_fallback is None and \
+            run_instant_task(task, ctx, overlay, speak=getattr(args, "speak", False)):
         return
 
     client = None
@@ -1122,7 +1105,13 @@ def _run_task(args, overlay, ctx):
                       if args.max_image_width else img.width)
             sent_h = max(1, round(img.height * sent_w / img.width))
             limits = _coordinate_prompt(normalized, sent_w, sent_h)
-            user_text = (f"TASK: {task}{_multi_part_note(task)}\n\n{limits}\n\n"
+            user_text = (f"TASK: {task}{_multi_part_note(task)}"
+                         + ((f"\n\nTo open it, search with the keyboard: "
+                             "press win, type the name, wait, press enter. "
+                             "Only use the `open` command if the search "
+                             "does not find it.")
+                            if pending_open_fallback else "")
+                         + f"\n\n{limits}\n\n"
                          + ("This is the initial screen.\n\n" if step == 1 else
                             "SCREEN CHANGED since your last action — react "
                             "to what is new on screen.\n\n"
@@ -1149,7 +1138,8 @@ def _run_task(args, overlay, ctx):
         typed_in_turn = False
         try:
             with closing(_response(client, user_text, img, step, overlay.stop_event,
-                                   planner, guidance)) as stream:
+                                   planner, guidance)) as raw_stream:
+                stream = _Peekable(raw_stream)
                 for cmd, scale in stream:
                     if _first_cmd:
                         PERF["last_ttft_ms"] = round(
@@ -1278,9 +1268,21 @@ def _run_task(args, overlay, ctx):
                                 _wait_for_stability(overlay.stop_event, args.action_delay, overlay)
                             # Never click a new page or accept a speculative "done"
                             # using a screenshot taken before this interaction.
+                            # Mouse actions always re-observe first; keyboard
+                            # chains (press/type/wait) keep going unless the
+                            # next command is a mouse action.
                             typed_in_turn = cmd.verb == "type"
-                            if cmd.verb not in ("move", "type") and not ctx._held_keys:
-                                break
+                            if not ctx._held_keys:
+                                if cmd.verb in ("click", "double", "drag",
+                                                "scroll", "open"):
+                                    break
+                                if cmd.verb in ("press", "wait", "type", "move",
+                                                "hold", "release"):
+                                    nxt = stream.peek()
+                                    if nxt is None or nxt[0].verb in (
+                                            "click", "double", "drag", "move",
+                                            "scroll"):
+                                        break
             PERF["last_model_ms"] = round(
                 (time.perf_counter() - t_decide) * 1000, 1)
             model_errors = 0
@@ -1354,6 +1356,36 @@ def _run_task(args, overlay, ctx):
         # Compatibility mode retains the previous inter-response delay.
         if not adaptive and time.perf_counter() - t_decide < 2.0 and not screen_changed:
             overlay.stop_event.wait(args.action_delay)
+
+    # Fallback for bare `open` tasks: the model loop ended (done, fail
+    # or step limit) but no new window appeared since the task started.
+    # Try the instant alias-open once, through the same safety gate.
+    # Never on user stop or when the window set could not be captured.
+    if (pending_open_fallback and live and open_before is not None
+            and not overlay.stop_event.is_set()):
+        try:
+            appeared = any(w[0] not in open_before
+                           for w in wininput.list_visible_windows())
+        except Exception:  # noqa: BLE001
+            appeared = True  # cannot tell: do not risk a duplicate open
+        if not appeared:
+            lines = instant.match(task)
+            if lines:
+                parsed = cmd_mod.parse_line(lines[0])
+                if isinstance(parsed, cmd_mod.Command):
+                    try:
+                        result = typed_text.scrub(
+                            actions.execute_command(parsed, ctx))
+                    except Exception as exc:  # noqa: BLE001
+                        result = f"ERROR: {exc}"
+                    if actions.classify_result(result) == "ok":
+                        overlay.post_status(
+                            f"Opened {pending_open_fallback} (fallback)",
+                            severity="done")
+                    else:
+                        overlay.post_status(
+                            f"FAIL: could not open {pending_open_fallback}: "
+                            f"{result}", severity="error")
 
     # Release in-process models so a second large model (or the next
     # task's) can load without exhausting memory. HTTP clients hold no
