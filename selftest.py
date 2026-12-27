@@ -1902,6 +1902,109 @@ def test_decision_model_rejects_done():
     assert decision_client.chat_vision.call_count == 2
 
 
+def test_precoded_actions():
+    """The expanded precoded set maps common phrases to key chords with
+    no model call, and task-like phrases still go to the model."""
+    import instant
+    cases = {
+        "select all": "press ctrl+a", "copy": "press ctrl+c",
+        "paste": "press ctrl+v", "cut": "press ctrl+x",
+        "save": "press ctrl+s", "print": "press ctrl+p",
+        "new window": "press ctrl+n", "close tab": "press ctrl+w",
+        "close window": "press alt+f4", "first tab": "press ctrl+1",
+        "last tab": "press ctrl+9", "switch window": "press alt+tab",
+        "minimize": "press win+down", "maximize": "press win+up",
+        "show desktop": "press win+d", "task manager": "press ctrl+shift+esc",
+        "run": "press win+r", "lock": "press win+l",
+        "settings": "press win+i", "search": "press win",
+        "go to top": "press ctrl+home", "go to bottom": "press ctrl+end",
+        "volume up": "press volumeup", "mute": "press volumemute",
+        "play": "press playpause", "next song": "press nexttrack",
+        "take a screenshot": "press win+shift+s",
+        "reset zoom": "press ctrl+0", "find next": "press ctrl+g",
+        "replace": "press ctrl+h", "redo": "press ctrl+y",
+    }
+    for phrase, expected in cases.items():
+        assert instant.match(phrase) == [expected], (phrase, instant.match(phrase))
+    # Task-like phrases must not be hijacked by the shortcut table.
+    for phrase in ("copy this file", "save this document", "search for mrbeast",
+                   "open settings and turn on dark mode", "close the window please"):
+        assert instant.match(phrase) is None, phrase
+    # Folder opens still resolve through the alias table.
+    assert instant.match("open downloads folder") == ['open "downloads folder"']
+    assert instant.match("open music") == ['open "music"']
+
+
+def test_background_click_posts_messages():
+    """Background clicks post down/up to the child window and fall back
+    (return False) when there is no child control."""
+    from unittest.mock import patch
+    import wininput
+    posted = []
+    with patch.object(wininput, "_child_window_at", return_value=42), \
+            patch.object(wininput, "_screen_to_client", return_value=(10, 20)), \
+            patch.object(wininput, "_post_message",
+                         side_effect=lambda h, m, w, l: posted.append((h, m, w, l)) or True):
+        assert wininput.background_click(100, 200, "left", 1) is True
+    assert posted == [(42, wininput.WM_LBUTTONDOWN, wininput.MK_LBUTTON,
+                       (20 << 16) | 10), (42, wininput.WM_LBUTTONUP, 0,
+                                          (20 << 16) | 10)], posted
+    with patch.object(wininput, "_child_window_at", return_value=None):
+        assert wininput.background_click(100, 200) is False
+    assert wininput.background_click(100, 200, "middle") is False
+
+
+def test_click_uses_background_path():
+    """In background mode a successful background click skips SendInput;
+    in drive mode it never tries."""
+    from unittest.mock import patch, Mock
+    import actions
+    import cursor
+    ctx = actions.Context(native=True, mode="background")
+    actions.set_context(ctx)
+    actions._last_move = (100, 200)
+    with patch.object(actions.wininput, "background_click", return_value=True) as bg, \
+            patch.object(actions.wininput, "mouse_click") as send, \
+            patch.object(cursor, "CURSOR"):
+        actions._click("left", 1)
+    bg.assert_called_once_with(100, 200, "left", 1)
+    send.assert_not_called()
+    ctx.mode = "drive"
+    with patch.object(actions.wininput, "background_click", return_value=True) as bg, \
+            patch.object(actions.wininput, "mouse_click", return_value=True) as send, \
+            patch.object(cursor, "CURSOR"):
+        actions._click("left", 1)
+    bg.assert_not_called()
+    send.assert_called_once()
+
+
+def test_demo_mode_sets_mock():
+    """The GUI Demo checkbox makes _on_start run the scripted mock."""
+    from unittest.mock import Mock, patch
+    import gui
+    app = gui.Launcher(None)
+    app._agent_running = False
+    app._demo = Mock()
+    app._demo.get.return_value = True
+    app._dry = Mock()
+    app._dry.get.return_value = False
+    app._mode = Mock()
+    app._mode.get.return_value = "background"
+    app._task = Mock()
+    app._task.get.return_value = "open notepad"
+    app._adaptive = Mock()
+    app._adaptive.get.return_value = True
+    app._agent_main = Mock()  # do not actually run the agent
+    captured = {}
+    def build_args(task, dry_run, mode=None):
+        captured["args"] = Mock()
+        return captured["args"]
+    app._build_args = build_args
+    with patch.object(gui, "_read_config", return_value={}):
+        app._on_start()
+    assert captured["args"].mock is True
+
+
 def run_all() -> int:
     print("Skydive-mini self-test (headless — no mic, no model)\n")
     for name, fn in [
@@ -1976,6 +2079,10 @@ def run_all() -> int:
         ("MCP run_task async", test_mcp_run_task_async),
         ("MCP observe + status", test_mcp_observe_and_status),
         ("decision model rejects done", test_decision_model_rejects_done),
+        ("precoded actions", test_precoded_actions),
+        ("background click posts messages", test_background_click_posts_messages),
+        ("click uses background path", test_click_uses_background_path),
+        ("demo mode sets mock", test_demo_mode_sets_mock),
     ]:
         _check(name, fn)
 

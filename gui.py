@@ -440,6 +440,7 @@ class Launcher:
         opts.pack(side="bottom", fill="x", padx=16, pady=(8, 12))
         opts.columnconfigure(0, weight=1)
         self._dry = tk.BooleanVar(value=False)
+        self._demo = tk.BooleanVar(value=False)
         self._speak = tk.BooleanVar(
             value=bool(_read_config().get("speak_outcome", True)))
         # No "ask before risky actions" toggle: mouse/keyboard actions
@@ -447,7 +448,8 @@ class Launcher:
         # credentials, payments, sending email) asks, always.
         for row, col, label, var, key in (
                 (0, 0, "Dry run (preview only)", self._dry, None),
-                (0, 1, "Speak outcomes aloud", self._speak, "speak_outcome")):
+                (0, 1, "Speak outcomes aloud", self._speak, "speak_outcome"),
+                (1, 0, "Demo (scripted, no model)", self._demo, None)):
             tk.Checkbutton(opts, text=label, variable=var, bg=BG, fg=FG,
                            selectcolor=INPUT, activebackground=BG,
                            activeforeground=ACCENT, font=(UI_FONT, 10),
@@ -1300,6 +1302,7 @@ class Launcher:
         self.stop_event.clear()
         args = self._build_args(task, self._dry.get(),
                                 mode=self._mode.get())
+        args.mock = self._demo.get()  # scripted demo: no model needed
         args.adaptive_wait = self._adaptive.get()
         args.speak = False  # GUI speaks outcomes via its own poller
         args.confirmer = self.confirm

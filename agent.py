@@ -926,7 +926,8 @@ def run_agent(args, overlay) -> None:
                           confirmations=getattr(args, "confirmations", True),
                           confirmer=confirmer, guide=(mode == "guide"),
                           ask_commands=getattr(args, "ask_commands", False),
-                          ask_files=getattr(args, "ask_files", False))
+                          ask_files=getattr(args, "ask_files", False),
+                          mode=mode)
     actions.set_context(ctx)
 
     # Skydive's own on-screen cursor: shows where the agent moves/clicks

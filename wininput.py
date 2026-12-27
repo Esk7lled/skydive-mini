@@ -142,6 +142,13 @@ _VK = {
 }
 for _i in range(1, 13):
     _VK[f"f{_i}"] = 0x6F + _i
+# Media / browser keys (VK codes, no keyboard-layout lookup needed).
+_VK.update({
+    "volumeup": 0xAF, "volumedown": 0xAE, "volumemute": 0xAD,
+    "playpause": 0xB3, "nexttrack": 0xB0, "prevtrack": 0xB1,
+    "stop": 0xB2, "browserback": 0xA6, "browserforward": 0xA7,
+    "browserrefresh": 0xA8, "browserstop": 0xA9, "browserhome": 0xAC,
+})
 for _c in "abcdefghijklmnopqrstuvwxyz":
     _VK[_c] = ord(_c.upper())
 for _d in "0123456789":
@@ -200,6 +207,80 @@ _BUTTON_DOWN = {"left": MOUSEEVENTF_LEFTDOWN, "right": MOUSEEVENTF_RIGHTDOWN,
                 "middle": MOUSEEVENTF_MIDDLEDOWN}
 _BUTTON_UP = {"left": MOUSEEVENTF_LEFTUP, "right": MOUSEEVENTF_RIGHTUP,
               "middle": MOUSEEVENTF_MIDDLEUP}
+
+
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
+WM_LBUTTONDBLCLK = 0x0203
+WM_RBUTTONDOWN = 0x0204
+WM_RBUTTONUP = 0x0205
+WM_RBUTTONDBLCLK = 0x0206
+MK_LBUTTON = 0x0001
+MK_RBUTTON = 0x0002
+
+
+def _child_window_at(x: int, y: int):
+    """The child window under (x, y), or None if the point is over the
+    top-level window itself (no real child control there)."""
+    user32 = ctypes.windll.user32
+    hwnd = user32.ChildWindowFromPoint(wintypes.POINT(x, y), True)
+    if not hwnd:
+        return None
+    # ChildWindowFromPoint returns the top-level window when there is no
+    # child control at the point; only a real child qualifies.
+    if user32.GetParent(hwnd) == 0:
+        return None
+    return int(hwnd)
+
+
+def _screen_to_client(hwnd: int, x: int, y: int):
+    user32 = ctypes.windll.user32
+    pt = wintypes.POINT(x, y)
+    if not user32.ScreenToClient(hwnd, ctypes.byref(pt)):
+        return None
+    return pt.x, pt.y
+
+
+def _post_message(hwnd: int, msg: int, wparam: int, lparam: int) -> bool:
+    return bool(ctypes.windll.user32.PostMessageW(
+        hwnd, msg, wparam, lparam))
+
+
+def background_click(x: int, y: int, button: str = "left",
+                     count: int = 1) -> bool:
+    """Click without moving the real pointer, by posting button messages
+    to the native child window under (x, y). Returns False when there is
+    no child control there or the messages fail, so the caller falls
+    back to SendInput. Works for classic Win32 controls (buttons, list
+    items, dialogs); web pages and custom-drawn apps fall back."""
+    if button not in ("left", "right"):
+        return False
+    try:
+        hwnd = _child_window_at(x, y)
+        if not hwnd:
+            return False
+        client = _screen_to_client(hwnd, x, y)
+        if client is None:
+            return False
+        cx, cy = client
+        lparam = (cy << 16) | (cx & 0xFFFF)
+        if button == "left":
+            down, up, dbl = WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK
+            mask = MK_LBUTTON
+        else:
+            down, up, dbl = WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDBLCLK
+            mask = MK_RBUTTON
+        for _ in range(max(1, count)):
+            if not _post_message(hwnd, down, mask, lparam):
+                return False
+            if count > 1:
+                if not _post_message(hwnd, dbl, mask, lparam):
+                    return False
+            if not _post_message(hwnd, up, 0, lparam):
+                return False
+        return True
+    except Exception:  # noqa: BLE001 - caller falls back to SendInput
+        return False
 
 
 def mouse_click(button: str = "left", count: int = 1) -> bool:

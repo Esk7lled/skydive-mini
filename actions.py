@@ -41,13 +41,14 @@ class Context:
 
     def __init__(self, dry_run: bool = False, confirmations: bool = True,
                  confirmer=None, guide: bool = False, native: bool | None = None,
-                 ask_commands=False, ask_files=False):
+                 ask_commands=False, ask_files=False, mode: str = "background"):
         self.ask_commands = ask_commands
         self.ask_files = ask_files
         self.dry_run = dry_run
         self.confirmations = confirmations
         self.confirmer = confirmer
         self.guide = guide
+        self.mode = mode
         self.native = wininput.available() if native is None else native
         self._held_keys: set = set()
         # Set by `detail` / `crop` commands; the agent loop reads and
@@ -84,7 +85,13 @@ def execute_command(cmd: Command, ctx: Context) -> str:
             voice.speak(text)
         return f"SPOKE: {text}"
     if verb == "point":
-        # Guide mode shows, it never acts: points are logged only.
+        # Guide mode shows, it never acts: move the agent cursor to the
+        # target so the user can see what is being pointed at.
+        try:
+            import cursor
+            cursor.CURSOR.moved(int(cmd.args["x"]), int(cmd.args["y"]))
+        except Exception:  # noqa: BLE001 - cursor is cosmetic
+            pass
         label = cmd.args.get("label", "")
         return (f"POINT: ({cmd.args['x']}, {cmd.args['y']})"
                 + (f" \"{label}\"" if label else ""))
@@ -283,7 +290,12 @@ def _xy(args: dict) -> "tuple[int, int]":
                       f"(virtual screen is {w}x{h} at {vx},{vy})")
 
 
+_last_move = (0, 0)  # last pointer position, for background clicks
+
+
 def _move(x: int, y: int) -> None:
+    global _last_move
+    _last_move = (x, y)
     import cursor
     if ctx_native():
         if not wininput.mouse_move(x, y):
@@ -296,6 +308,13 @@ def _move(x: int, y: int) -> None:
 def _click(button: str, count: int) -> None:
     import cursor
     if ctx_native():
+        # Background mode: click native child controls by posting
+        # messages, without moving the real pointer. Falls back to
+        # SendInput when there is no child control or posting fails.
+        if _ctx.mode == "background" and wininput.background_click(
+                _last_move[0], _last_move[1], button, count):
+            cursor.CURSOR.clicked(button)
+            return
         if not wininput.mouse_click(button, count):
             raise ActionError("Windows rejected the click")
     else:
@@ -411,11 +430,18 @@ _APP_ALIASES = {
     "computer": "explorer",
     "files": "explorer",
     "documents": "shell:Personal",
+    "documents folder": "shell:Personal",
     "downloads": "shell:Downloads",
+    "downloads folder": "shell:Downloads",
     "desktop": "shell:Desktop",
+    "desktop folder": "shell:Desktop",
     "pictures": "shell:My Pictures",
+    "pictures folder": "shell:My Pictures",
+    "music": "shell:My Music",
     "music folder": "shell:My Music",
     "videos": "shell:My Videos",
+    "videos folder": "shell:My Videos",
+    "mspaint": "mspaint",
     "calculator": "calc",
     "calc": "calc",
     "terminal": "wt",
