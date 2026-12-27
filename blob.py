@@ -10,7 +10,12 @@ from theme import (BG, SURFACE, FG, MUTED, BORDER, HOVER, UI_FONT, ACCENT,
 
 _KEY = "#ff00ff"
 _COLORS = {"Listening": ACCENT, "Working": "#a5b4fc", "Speaking": "#67e8f9",
-           "Ready": MUTED, "Done": GREEN_TEXT, "Stopped": RED_TEXT}
+           "Ready": MUTED, "Done": GREEN_TEXT, "Stopped": RED_TEXT,
+           "Observing": "#38bdf8", "Acting": "#c084fc", "Waiting": "#fcd34d",
+           "Paused": MUTED, "Error": RED_TEXT, "Offline": "#f87171"}
+# States the GUI sets explicitly via set_state(); _draw falls back to the
+# live-flag logic (listening/running/speaking) for everything else.
+_EXPLICIT_STATES = {"observing", "acting", "waiting", "paused", "error", "offline"}
 
 
 class BlobOverlay:
@@ -210,8 +215,6 @@ class BlobOverlay:
                 self._outcome = ""
                 continue
             else:
-                if text.startswith("You: "):
-                    self._outcome = self._step = ""
                 if severity in ("done", "error"):
                     self._outcome = "Done" if severity == "done" else "Stopped"
                     self._outcome_until = time.monotonic() + 2
@@ -222,9 +225,11 @@ class BlobOverlay:
             box = self._box
             box.configure(state="normal")
             box.delete("1.0", "end")
-            lines = self._lines + (["You: " + self._preview + "…"] if self._preview else [])
+            # The transcript box shows only the assistant's replies.
+            # Live speech previews are shown by the mic meter, not here.
+            lines = self._lines
             for index, line in enumerate(lines):
-                tag = "older" if index < len(lines)-1 else ("preview" if self._preview else "")
+                tag = "older" if index < len(lines)-1 else ""
                 box.insert("end", ("\n" if index else "") + line, tag)
             box.see("end")
             box.configure(state="disabled")
@@ -240,6 +245,8 @@ class BlobOverlay:
             state = "Working"
         elif self._outcome and t < self._outcome_until:
             state = self._outcome
+        if self._state in _EXPLICIT_STATES:
+            state = self._state.capitalize()
         if voice.is_speaking():
             state = "Speaking"
         color = _COLORS[state]

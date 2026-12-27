@@ -208,13 +208,24 @@ class Launcher:
             pass
 
         nb = ttk.Notebook(root)
-        agent_tab = tk.Frame(nb, bg=BG)
-        settings_tab = tk.Frame(nb, bg=BG)
-        nb.add(agent_tab, text="  Agent  ")
-        nb.add(settings_tab, text="  Settings  ")
+        self._nb = nb
+        self._activity = []  # (time, task, outcome) — no typed text, no screenshots
+        self._current_task = ""
+        tabs = {}
+        for name in ("Agent", "Activity", "Models", "Voice", "Memory",
+                     "Diagnostics", "Settings", "About"):
+            frame = tk.Frame(nb, bg=BG)
+            tabs[name] = frame
+            nb.add(frame, text=f"  {name}  ")
 
-        self._build_agent_tab(agent_tab)
-        self._build_settings_tab(settings_tab)
+        self._build_agent_tab(tabs["Agent"])
+        self._build_activity_tab(tabs["Activity"])
+        self._build_models_tab(tabs["Models"])
+        self._build_voice_tab(tabs["Voice"])
+        self._build_memory_tab(tabs["Memory"])
+        self._build_diagnostics_tab(tabs["Diagnostics"])
+        self._build_settings_tab(tabs["Settings"])
+        self._build_about_tab(tabs["About"])
 
         # minimize-to-blob: when the window is minimized, the app becomes
         # the floating blob overlay instead
@@ -471,6 +482,275 @@ class Launcher:
         entry.bind("<FocusIn>", _on_focus_in)
         entry.bind("<FocusOut>", _on_focus_out)
 
+    def _build_activity_tab(self, parent) -> None:
+        import tkinter as tk
+        tk.Label(parent, text="Recent tasks", bg=BG, fg=ACCENT,
+                 font=(UI_FONT, 12, "bold")).pack(anchor="w", padx=16, pady=(14, 6))
+        tk.Label(parent, text="Task, outcome and time only — never typed text "
+                 "or screenshots. Kept in memory for this session.",
+                 bg=BG, fg=MUTED, font=(UI_FONT, 9), wraplength=560,
+                 justify="left").pack(anchor="w", padx=16, pady=(0, 8))
+        self._activity_text = tk.Text(parent, bg=SURFACE, fg=FG, wrap="word",
+                                      insertbackground=ACCENT, padx=12, pady=10,
+                                      highlightthickness=1, highlightbackground=BORDER,
+                                      highlightcolor=ACCENT, font=(UI_FONT, 10),
+                                      relief="flat", state="disabled")
+        self._activity_text.pack(fill="both", expand=True, padx=16, pady=(0, 14))
+        self._refresh_activity()
+
+    def _refresh_activity(self) -> None:
+        if not hasattr(self, "_activity_text"):
+            return
+        box = self._activity_text
+        box.configure(state="normal")
+        box.delete("1.0", "end")
+        if not self._activity:
+            box.insert("end", "(no tasks yet — run one from the Agent tab)")
+        for when, task, outcome in reversed(self._activity):
+            box.insert("end", f"{when}  {task}\n        {outcome}\n")
+        box.configure(state="disabled")
+
+    def _build_models_tab(self, parent) -> None:
+        import tkinter as tk
+        tk.Label(parent, text="Models", bg=BG, fg=ACCENT,
+                 font=(UI_FONT, 12, "bold")).pack(anchor="w", padx=16, pady=(14, 6))
+        self._models_text = tk.Text(parent, bg=SURFACE, fg=FG, wrap="word",
+                                    insertbackground=ACCENT, padx=12, pady=10,
+                                    highlightthickness=1, highlightbackground=BORDER,
+                                    highlightcolor=ACCENT, font=(UI_FONT, 10),
+                                    relief="flat", state="disabled")
+        self._models_text.pack(fill="both", expand=True, padx=16, pady=(0, 8))
+        tk.Button(parent, text="Refresh", command=self._refresh_models_tab,
+                  bg=BLUE, fg=ON_COLOR, font=(UI_FONT, 9, "bold"),
+                  relief="flat", cursor="hand2").pack(anchor="w", padx=16, pady=(0, 14))
+        self._refresh_models_tab()
+
+    def _refresh_models_tab(self) -> None:
+        if not hasattr(self, "_models_text"):
+            return
+        import catalog
+        cfg = _read_config()
+        model = cfg.get("model") or "(automatic selection)"
+        url = cfg.get("base_url") or "http://localhost:1234/v1"
+        direct = str(cfg.get("inference", "http")).lower() == "direct"
+        probe = catalog.Model(model, _provider(url), gguf=cfg.get("gguf") or "",
+                              url="" if direct else url)
+        caps = probe.capabilities()
+        lines = [f"Active model: {model}",
+                 f"Provider: {_provider(url)}  ·  "
+                 f"{'direct (in-process)' if direct else 'HTTP server'}"]
+        if cfg.get("planner_model"):
+            lines.append(f"Planner: {cfg['planner_model']} (optional, off by default)")
+        lines.append("Capabilities (from name/metadata only): "
+                     + ", ".join(f"{k}={'yes' if v else 'no'}"
+                                  for k, v in caps.items()))
+        try:
+            hw = catalog.hardware()
+            lines.append(f"Hardware: {hw['cpu']}  ·  {hw['ram']:.0f} GB RAM  ·  "
+                         f"{hw['gpu']}  ·  {hw['vram'] or '—'} GB VRAM  ·  "
+                         f"{hw['free']:.0f} GB free")
+        except Exception as exc:  # noqa: BLE001
+            lines.append(f"Hardware detection failed: {exc}")
+        lines.append("Change the model in Settings, or run the setup wizard "
+                     "to search the computer for models.")
+        box = self._models_text
+        box.configure(state="normal")
+        box.delete("1.0", "end")
+        box.insert("end", "\n".join(lines))
+        box.configure(state="disabled")
+
+    def _build_voice_tab(self, parent) -> None:
+        import tkinter as tk
+        import tkinter.ttk as ttk
+        tk.Label(parent, text="Voice", bg=BG, fg=ACCENT,
+                 font=(UI_FONT, 12, "bold")).pack(anchor="w", padx=16, pady=(14, 6))
+        vrow = tk.Frame(parent, bg=BG)
+        vrow.pack(fill="x", padx=16, pady=6)
+        tk.Label(vrow, text="Whisper model", bg=BG, fg=MUTED,
+                 font=(UI_FONT, 10)).pack(side="left")
+        self._whisper_var = tk.StringVar(value=_read_config().get("whisper_model", "base"))
+        ttk.Combobox(vrow, textvariable=self._whisper_var, width=10,
+                     values=("tiny", "base", "small", "medium"),
+                     state="readonly", font=(UI_FONT, 10)).pack(side="left", padx=8)
+        tk.Button(vrow, text="Save", command=self._on_save_voice, bg=GREEN,
+                  fg=ON_COLOR, font=(UI_FONT, 9, "bold"), relief="flat",
+                  cursor="hand2").pack(side="left")
+        tk.Button(vrow, text="Test voice", command=self._test_voice, bg=BLUE,
+                  fg=ON_COLOR, font=(UI_FONT, 9, "bold"), relief="flat",
+                  cursor="hand2").pack(side="right")
+        crow = tk.Frame(parent, bg=BG)
+        crow.pack(anchor="w", padx=16, pady=8)
+        self._bargein_var = tk.BooleanVar(
+            value=bool(_read_config().get("barge_in", True)))
+        tk.Checkbutton(crow, text="Interrupt speech by talking",
+                       variable=self._bargein_var, command=self._on_bargein_toggle,
+                       bg=BG, fg=FG, selectcolor=INPUT, activebackground=BG,
+                       activeforeground=ACCENT, font=(UI_FONT, 10)).pack(side="left", padx=(0, 16))
+        self._sounds_var = tk.BooleanVar(
+            value=bool(_read_config().get("sounds", False)))
+        tk.Checkbutton(crow, text="Play status sounds",
+                       variable=self._sounds_var, command=self._on_sounds_toggle,
+                       bg=BG, fg=FG, selectcolor=INPUT, activebackground=BG,
+                       activeforeground=ACCENT, font=(UI_FONT, 10)).pack(side="left")
+        tk.Label(parent, text="Speech recognition is local Whisper (offline "
+                 "after the first model download). Speech output uses "
+                 "Windows SAPI voices. Raw microphone recordings are "
+                 "never stored.", bg=BG, fg=MUTED, font=(UI_FONT, 9),
+                 wraplength=560, justify="left").pack(anchor="w", padx=16, pady=(8, 0))
+
+    def _build_memory_tab(self, parent) -> None:
+        import tkinter as tk
+        tk.Label(parent, text="Memory — taught names", bg=BG, fg=ACCENT,
+                 font=(UI_FONT, 12, "bold")).pack(anchor="w", padx=16, pady=(14, 6))
+        tk.Label(parent, text="Teach Skydive what a spoken name means. "
+                 "Only names you teach are remembered — never passwords, "
+                 "codes or screen content.", bg=BG, fg=MUTED,
+                 font=(UI_FONT, 9), wraplength=560, justify="left").pack(
+                     anchor="w", padx=16, pady=(0, 8))
+        row = tk.Frame(parent, bg=BG)
+        row.pack(fill="x", padx=16, pady=4)
+        tk.Label(row, text="Teach a name:", bg=BG, fg=MUTED,
+                 font=(UI_FONT, 10)).pack(side="left")
+        self._teach_name = tk.Entry(row, width=12, bg=INPUT, fg=FG,
+                                    insertbackground=FG, font=(UI_FONT, 10),
+                                    relief="flat", highlightthickness=1,
+                                    highlightbackground=BORDER, highlightcolor=ACCENT)
+        self._teach_name.pack(side="left", fill="x", expand=True, padx=(8, 4))
+        self._ghost(self._teach_name, "spoken name")
+        tk.Label(row, text="→", bg=BG, fg=MUTED, font=(UI_FONT, 10)).pack(side="left")
+        self._teach_target = tk.Entry(row, width=16, bg=INPUT, fg=FG,
+                                      insertbackground=FG, font=(UI_FONT, 10),
+                                      relief="flat", highlightthickness=1,
+                                      highlightbackground=BORDER, highlightcolor=ACCENT)
+        self._teach_target.pack(side="left", fill="x", expand=True, padx=(4, 8))
+        self._ghost(self._teach_target, "app name, website or path")
+        tk.Button(row, text="Add", command=self._on_teach_add, bg=BLUE,
+                  fg=ON_COLOR, font=(UI_FONT, 9, "bold"), relief="flat",
+                  cursor="hand2").pack(side="left")
+        self._learned_inner = tk.Frame(parent, bg=INPUT)
+        self._learned_inner.pack(fill="x", padx=16, pady=(10, 0))
+        self._refresh_learned_list()
+        actions_row = tk.Frame(parent, bg=BG)
+        actions_row.pack(anchor="w", padx=16, pady=(10, 0))
+        tk.Button(actions_row, text="Export…", command=self._on_memory_export,
+                  bg=BLUE, fg=ON_COLOR, font=(UI_FONT, 9, "bold"),
+                  relief="flat", cursor="hand2").pack(side="left", padx=(0, 8))
+        tk.Button(actions_row, text="Clear all…", command=self._on_memory_clear,
+                  bg=RED, fg=ON_COLOR, font=(UI_FONT, 9, "bold"),
+                  relief="flat", cursor="hand2").pack(side="left")
+        import actions
+        tk.Label(parent, text=f"Saved in {actions._learned_path()}", bg=BG,
+                 fg=MUTED, font=(UI_FONT, 9)).pack(anchor="w", padx=16, pady=(8, 0))
+
+    def _on_memory_export(self) -> None:
+        import json
+        import tkinter.filedialog as fd
+        import actions
+        path = fd.asksaveasfilename(parent=self._root, defaultextension=".json",
+                                    filetypes=[("JSON", "*.json")],
+                                    title="Export taught names")
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(actions.learned_aliases(), f, indent=2, sort_keys=True)
+        except OSError as exc:
+            self.post_status(f"Export failed: {exc}", "error")
+            return
+        self.post_status(f"Exported taught names to {path}", "success")
+
+    def _on_memory_clear(self) -> None:
+        import tkinter.messagebox as mb
+        import actions
+        if not mb.askyesno("Skydive-mini — memory",
+                           "Forget every taught name? Settings are not affected.",
+                           parent=self._root):
+            return
+        for name in list(actions.learned_aliases()):
+            actions.remove_learned_alias(name)
+        self._refresh_learned_list()
+        self.post_status("All taught names forgotten", "success")
+
+    def _build_diagnostics_tab(self, parent) -> None:
+        import tkinter as tk
+        tk.Label(parent, text="Diagnostics", bg=BG, fg=ACCENT,
+                 font=(UI_FONT, 12, "bold")).pack(anchor="w", padx=16, pady=(14, 6))
+        self._diag_text = tk.Text(parent, bg=SURFACE, fg=FG, wrap="word",
+                                  insertbackground=ACCENT, padx=12, pady=10,
+                                  highlightthickness=1, highlightbackground=BORDER,
+                                  highlightcolor=ACCENT, font=(UI_FONT, 10),
+                                  relief="flat", state="disabled")
+        self._diag_text.pack(fill="both", expand=True, padx=16, pady=(0, 8))
+        row = tk.Frame(parent, bg=BG)
+        row.pack(anchor="w", padx=16, pady=(0, 14))
+        tk.Button(row, text="Refresh", command=self._refresh_diagnostics,
+                  bg=BLUE, fg=ON_COLOR, font=(UI_FONT, 9, "bold"),
+                  relief="flat", cursor="hand2").pack(side="left", padx=(0, 8))
+        tk.Button(row, text="Export report…", command=self._on_diag_export,
+                  bg=BLUE, fg=ON_COLOR, font=(UI_FONT, 9, "bold"),
+                  relief="flat", cursor="hand2").pack(side="left")
+        self._refresh_diagnostics()
+
+    def _diagnostics_data(self) -> dict:
+        import agent
+        import catalog
+        data = {"version": updates.VERSION, "perf": agent.perf_snapshot()}
+        try:
+            data["hardware"] = catalog.hardware()
+        except Exception as exc:  # noqa: BLE001
+            data["hardware_error"] = type(exc).__name__
+        cfg = _read_config()
+        data["config_keys"] = sorted(cfg.keys())
+        data["config_valid"] = True
+        try:
+            preferences.endpoint(cfg.get("base_url") or "http://localhost:1234/v1")
+        except ValueError as exc:
+            data["config_valid"] = False
+            data["config_error"] = str(exc)
+        return data
+
+    def _refresh_diagnostics(self) -> None:
+        if not hasattr(self, "_diag_text"):
+            return
+        import json
+        box = self._diag_text
+        box.configure(state="normal")
+        box.delete("1.0", "end")
+        box.insert("end", json.dumps(self._diagnostics_data(), indent=2,
+                                     default=str))
+        box.configure(state="disabled")
+
+    def _on_diag_export(self) -> None:
+        import json
+        import tkinter.filedialog as fd
+        path = fd.asksaveasfilename(parent=self._root, defaultextension=".json",
+                                    filetypes=[("JSON", "*.json")],
+                                    title="Export diagnostic report")
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(self._diagnostics_data(), f, indent=2, default=str)
+        except OSError as exc:
+            self.post_status(f"Export failed: {exc}", "error")
+            return
+        self.post_status(f"Diagnostic report written to {path}", "success")
+
+    def _build_about_tab(self, parent) -> None:
+        import tkinter as tk
+        tk.Label(parent, text="About", bg=BG, fg=ACCENT,
+                 font=(UI_FONT, 12, "bold")).pack(anchor="w", padx=16, pady=(14, 6))
+        tk.Label(parent, text=f"Skydive Mini {updates.VERSION}\n\n"
+                 "An unofficial, independent voice-controlled desktop "
+                 "assistant. Inspired by ChatGPT Skydive and Freefall. "
+                 "Not affiliated with, endorsed by, or connected to "
+                 "OpenAI or the Freefall project.\n\n"
+                 "License: MIT. Parts of this project are derivatives of "
+                 "Freefall (MIT); see THIRD_PARTY_LICENSES.md.\n\n"
+                 "https://github.com/Esk7lled/skydive-mini",
+                 bg=BG, fg=FG, font=(UI_FONT, 10), justify="left",
+                 wraplength=560).pack(anchor="w", padx=16, pady=6)
+
     def _build_settings_tab(self, parent) -> None:
         import tkinter as tk
         import tkinter.ttk as ttk
@@ -492,21 +772,7 @@ class Launcher:
 
         self._root.bind("<MouseWheel>", scroll, add="+")
 
-        vcard = self._card(parent, "Voice")
-        vrow = tk.Frame(vcard, bg=SURFACE)
-        vrow.pack(fill="x")
-        tk.Label(vrow, text="Whisper model", bg=SURFACE, fg=MUTED,
-                 font=(UI_FONT, 10)).pack(side="left")
-        self._whisper_var = tk.StringVar(value=_read_config().get("whisper_model", "base"))
-        ttk.Combobox(vrow, textvariable=self._whisper_var, width=10,
-                     values=("tiny", "base", "small", "medium"),
-                     state="readonly", font=(UI_FONT, 10)).pack(side="left", padx=8)
-        tk.Button(vrow, text="Save", command=self._on_save_voice, bg=GREEN,
-                  fg=ON_COLOR, font=(UI_FONT, 9, "bold"), relief="flat",
-                  cursor="hand2").pack(side="left")
-        tk.Button(vrow, text="Test voice", command=self._test_voice, bg=BLUE,
-                  fg=ON_COLOR, font=(UI_FONT, 9, "bold"), relief="flat",
-                  cursor="hand2").pack(side="right")
+        # Voice controls live in the Voice tab (single source of truth).
 
         # --- MODEL card ---
         mcard = self._card(parent, "Model")
@@ -604,26 +870,6 @@ class Launcher:
         # stack; visibility is toggled by packing/unpacking the inner frame
         self._model_list_frame.pack(fill="x", pady=(4, 0))
 
-        # barge-in + UI sounds toggles (both persist to config.json)
-        crow2 = tk.Frame(vcard, bg=SURFACE)
-        crow2.pack(anchor="w", pady=(8, 0))
-        self._bargein_var = tk.BooleanVar(
-            value=bool(_read_config().get("barge_in", True)))
-        tk.Checkbutton(
-            crow2, text="Interrupt speech by talking",
-            variable=self._bargein_var, command=self._on_bargein_toggle,
-            bg=SURFACE, fg=MUTED, selectcolor=INPUT,
-            activebackground=SURFACE, activeforeground=FG,
-            font=(UI_FONT, 9)).pack(side="left", padx=(0, 16))
-        self._sounds_var = tk.BooleanVar(
-            value=bool(_read_config().get("sounds", False)))
-        tk.Checkbutton(
-            crow2, text="Play status sounds",
-            variable=self._sounds_var, command=self._on_sounds_toggle,
-            bg=SURFACE, fg=MUTED, selectcolor=INPUT,
-            activebackground=SURFACE, activeforeground=FG,
-            font=(UI_FONT, 9)).pack(side="left")
-
         safety = self._card(parent, "Safety")
         tk.Checkbutton(safety, text="Ask before risky actions", variable=self._confirm,
                        command=lambda: _save_config_key("confirmations", self._confirm.get()),
@@ -649,42 +895,7 @@ class Launcher:
             activebackground=SURFACE, activeforeground=FG,
             font=(UI_FONT, 9), justify="left").pack(anchor="w")
 
-        row = tk.Frame(lcard, bg=SURFACE)
-        row.pack(anchor="w", fill="x", pady=(6, 0))
-        tk.Label(row, text="Teach a name:", bg=SURFACE, fg=MUTED,
-                 font=(UI_FONT, 9)).pack(side="left")
-        self._teach_name = tk.Entry(row, width=12, bg=INPUT, fg=FG,
-                                    insertbackground=FG,
-                                    font=(UI_FONT, 9), relief="flat",
-                                    highlightthickness=1,
-                                    highlightbackground=BORDER,
-                                    highlightcolor=ACCENT)
-        self._teach_name.pack(side="left", fill="x", expand=True, padx=(8, 4))
-        self._ghost(self._teach_name, "spoken name")
-        tk.Label(row, text="→", bg=SURFACE, fg=MUTED,
-                 font=(UI_FONT, 9)).pack(side="left")
-        self._teach_target = tk.Entry(row, width=16, bg=INPUT,
-                                      fg=FG,
-                                      insertbackground=FG,
-                                      font=(UI_FONT, 9), relief="flat",
-                                      highlightthickness=1,
-                                      highlightbackground=BORDER,
-                                      highlightcolor=ACCENT)
-        self._teach_target.pack(side="left", fill="x", expand=True, padx=(4, 8))
-        self._ghost(self._teach_target, "app name, website or path")
-        tk.Button(row, text="Add", command=self._on_teach_add, bg=BLUE,
-                  fg=ON_COLOR, font=(UI_FONT, 9, "bold"), relief="flat",
-                  cursor="hand2").pack(side="left")
-
-        self._learned_inner = tk.Frame(lcard, bg=INPUT)
-        self._learned_inner.pack(fill="x", pady=(8, 0))
-        self._refresh_learned_list()
-        path = tk.Label(lcard, text=f"Saved in {actions._learned_path()}",
-                        bg=SURFACE, fg=MUTED, justify="left", anchor="w",
-                        font=(UI_FONT, 9))
-        path.pack(fill="x", pady=(6, 0))
-        path.bind("<Configure>", _wrap_label)
-
+        # Teach / learned-name management lives in the Memory tab.
         wrow = tk.Frame(lcard, bg=SURFACE)
         wrow.pack(anchor="w", pady=(8, 0))
         tk.Button(wrow, text="🧙 Setup wizard…", command=self._open_wizard,
@@ -1035,6 +1246,7 @@ class Launcher:
         if not task:
             self.post_status("Enter a task first", "error")
             return
+        self._current_task = task
         if self._agent_running:
             self.post_status("Stop the current task before starting another.", "info")
             return
@@ -1112,10 +1324,19 @@ class Launcher:
         try:
             while True:
                 text, severity = self._status_q.get_nowait()
+                if text.startswith(("DONE:", "FAIL:")):
+                    import time as _time
+                    self._activity.append((_time.strftime("%H:%M:%S"),
+                                           self._current_task, text[:90]))
+                    self._activity = self._activity[-50:]
+                    self._refresh_activity()
                 self._status.config(text=text[:200],
                                     fg=_status_color(text, severity))
                 if self._blob is not None:
                     self._blob.set_text(text, severity)
+                    self._blob.set_state(_blob_state(text, severity,
+                                                     self._agent_running,
+                                                     bool(self._listener and self._listener.running)))
                 if severity == "done":
                     import voice
                     voice.play_sound("done")
@@ -1146,6 +1367,8 @@ class Launcher:
                 if answered.is_set() or self.stop_event.is_set():
                     answered.set()
                     continue
+                if self._blob is not None:
+                    self._blob.set_state("waiting")
                 try:
                     import tkinter.messagebox as mb
                     result["ok"] = bool(mb.askyesno(
@@ -1190,6 +1413,27 @@ _SPEAKABLE = ("DONE:", "FAIL:", "STOPPED", "model error",
 
 def _is_speakable(text: str) -> bool:
     return text.startswith(_SPEAKABLE)
+
+
+def _blob_state(text: str, severity: str | None, agent_running: bool,
+                listening: bool) -> str:
+    """Map a status update to a blob state. Explicit states (error,
+    offline, waiting, paused, observing, acting) override the blob's
+    live-flag fallback; anything else returns "idle" so the fallback
+    (Listening/Working/Ready) applies."""
+    if severity == "error":
+        low = text.lower()
+        return "offline" if ("model error" in low or "unreachable" in low
+                             or "model unreachable" in low) else "error"
+    if severity == "done":
+        return "idle"
+    if text.startswith("step "):
+        return "observing"
+    if text.startswith("Paused"):
+        return "paused"
+    if agent_running:
+        return "acting"
+    return "idle"
 
 
 def _status_color(text: str, severity: str | None = None) -> str:
