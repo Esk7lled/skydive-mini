@@ -280,7 +280,6 @@ class Launcher:
             self._inference_var.set(str(cfg.get("inference", "http")).lower())
             self._bargein_var.set(bool(cfg.get("barge_in", True)))
             self._sounds_var.set(bool(cfg.get("sounds")))
-            self._confirm.set(bool(cfg.get("confirmations", True)))
             self._learn_var.set(bool(cfg.get("learn_mode")))
             self._speak.set(bool(cfg.get("speak_outcome", True)))
             self._mode.set(str(cfg.get("mode") or "background"))
@@ -418,11 +417,12 @@ class Launcher:
         self._dry = tk.BooleanVar(value=False)
         self._speak = tk.BooleanVar(
             value=bool(_read_config().get("speak_outcome", True)))
-        self._confirm = tk.BooleanVar(value=bool(_read_config().get("confirmations", True)))
+        # No "ask before risky actions" toggle: mouse/keyboard actions
+        # never prompt; only sensitive typed content (card numbers,
+        # credentials, payments, sending email) asks, always.
         for row, col, label, var, key in (
                 (0, 0, "Dry run (preview only)", self._dry, None),
-                (0, 1, "Speak outcomes aloud", self._speak, "speak_outcome"),
-                (1, 0, "Ask before risky actions", self._confirm, "confirmations")):
+                (0, 1, "Speak outcomes aloud", self._speak, "speak_outcome")):
             tk.Checkbutton(opts, text=label, variable=var, bg=BG, fg=FG,
                            selectcolor=INPUT, activebackground=BG,
                            activeforeground=ACCENT, font=(UI_FONT, 10),
@@ -869,10 +869,11 @@ class Launcher:
         self._model_list_frame.pack(fill="x", pady=(4, 0))
 
         safety = self._card(parent, "Safety")
-        tk.Checkbutton(safety, text="Ask before risky actions", variable=self._confirm,
-                       command=lambda: _save_config_key("confirmations", self._confirm.get()),
-                       bg=SURFACE, fg=FG, selectcolor=INPUT, activebackground=SURFACE,
-                       activeforeground=ACCENT, font=(UI_FONT, 10)).pack(anchor="w")
+        tk.Label(safety, text="Mouse and keyboard actions never ask for "
+                 "permission. Only sensitive typed content — card numbers, "
+                 "credentials, payments, or sending an email — asks first.",
+                 bg=SURFACE, fg=MUTED, font=(UI_FONT, 9), justify="left",
+                 wraplength=520).pack(anchor="w", padx=4)
         tk.Label(safety, text="Press Esc twice during a task to stop it.",
                  bg=SURFACE, fg=MUTED, font=(UI_FONT, 9)).pack(anchor="w", padx=4)
 
@@ -1264,8 +1265,7 @@ class Launcher:
         self._voice_queue = queue.Queue()
         self.stop_event.clear()
         args = self._build_args(task, self._dry.get(),
-                                mode=self._mode.get(),
-                                confirmations=self._confirm.get())
+                                mode=self._mode.get())
         args.adaptive_wait = self._adaptive.get()
         args.speak = False  # GUI speaks outcomes via its own poller
         args.confirmer = self.confirm

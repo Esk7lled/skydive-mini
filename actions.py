@@ -93,15 +93,14 @@ def execute_command(cmd: Command, ctx: Context) -> str:
     if ctx.dry_run:
         return f"[dry-run] would perform: {typed_text.scrub(cmd.raw)}"
 
-    # Safety gate.
+    # Safety gate. Only sensitive typed content (card numbers,
+    # credentials, payments, sending email) confirms; mouse and
+    # keyboard actions never prompt. The legacy ask_files/ask_commands
+    # Context flags are accepted but no longer gate basic actions.
     verdict = safety.check_command(cmd, ctx.confirmations)
     if verdict.decision == "deny":
         return f"ERROR: refused by safety gate ({verdict.reason})"
     reason = verdict.reason if verdict.decision == "confirm" else ""
-    if ctx.ask_files and safety.may_share_files(cmd):
-        reason = "This action could select, attach or share files."
-    elif ctx.ask_commands and verb != "wait" and not reason:
-        reason = "You requested approval before running commands."
     if reason:
         prompt = (f"Skydive-mini wants to run:\n\n    {cmd.raw}\n\n"
                   f"Reason: {reason}\n\nAllow? [y/N]")

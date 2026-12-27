@@ -51,7 +51,7 @@ class SetupWizard:
         self.mics, self.voices, self.models = {}, [], []
         self.v = {k: self.var(v) for k, v in recommend(cfg, {"ram_gb": total_ram_gb()}).items()}
         for key, value in dict(voice_speed=190, voice_volume=100, voice_id="", microphone="",
-                               ask_commands=True, ask_files=True, auto_update=True, gguf="",
+                               ask_commands=False, ask_files=False, auto_update=True, gguf="",
                                api_format="openai").items():
             self.v[key] = self.var(cfg.get(key) if cfg.get(key) is not None else value)
         self.v["detect"] = self.var(cfg.get("language", "en") == "")
@@ -813,13 +813,13 @@ class SetupWizard:
         c.create_line(*map(p, [66, 104, 87, 125, 125, 82]), width=p(8), fill=TEXT_FG,
                       joinstyle="round", capstyle="round")
         box = self.frame(group, side="left", fill="x", expand=True, padx=p(14))
-        for name, key in (("commands", "ask_commands"), ("files", "ask_files"), ("updates", "auto_update")):
-            self.toggle(box, self.t[name], key)
-            self.frame(box, LINE).config(height=1)
-        self.label(box, "File protection asks about clicks, drags, paths and paste. It cannot identify every upload in other apps.",
+        self.toggle(box, self.t["updates"], "auto_update")
+        self.label(box, "Mouse and keyboard actions never ask for permission. "
+                   "Only sensitive typed content — card numbers, credentials, "
+                   "payments, or sending an email — asks first.",
                    14, MUTED, wrap=570, anchor="w", pady=p(6))
         line = self.frame(box, fill="x", pady=p(2))
-        for name, key in [("Risk alerts", "confirmations"), ("Learn names", "learn_mode"),
+        for name, key in [("Learn names", "learn_mode"),
                           ("Sounds", "sounds"), ("Adaptive waits", "adaptive_wait")]:
             tk.Checkbutton(line, text=name, variable=self.v[key], bg=BG, fg=MUTED,
                            activebackground=BG, activeforeground=CYAN, selectcolor=CARD,
