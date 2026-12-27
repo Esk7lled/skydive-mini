@@ -68,14 +68,18 @@ def make_client(args):
         # Shared, cached client: loading an 8B GGUF takes ~a minute, so
         # tasks must reuse the loaded model instead of reloading it.
         from localmodel import get_client
-        return get_client(
+        local = get_client(
             args.model or "",
             gguf=getattr(args, "gguf", None),
             n_gpu_layers=int(getattr(args, "n_gpu_layers", None) or -1),
             n_ctx=int(getattr(args, "n_ctx", None) or 8192),
             max_image_width=args.max_image_width,
-            main_gpu=getattr(args, "main_gpu", None) or None,
+            main_gpu=getattr(args, "main_gpu", None),
         )
+        if getattr(args, "cuda_worker", False):
+            from gpu_worker import Accelerated
+            return Accelerated(local)
+        return local
     import preferences
     return VisionClient(args.base_url, args.model or "",
                         args.api_key or preferences.key_for(args.base_url),
@@ -481,7 +485,7 @@ def _wait_for_stability(stop, cap, overlay=None):
         previous = signature
 
 
-def _verify_window_appeared(before: set, timeout: float = 3.0) -> bool:
+def _verify_window_appeared(before: set, timeout: float = 3.0, stop=None) -> bool:
     """True if a new visible titled window appeared within `timeout`.
     Best-effort and deterministic (no model call). False means
     *unverified*, not necessarily failed: the app may have opened into
@@ -494,11 +498,14 @@ def _verify_window_appeared(before: set, timeout: float = 3.0) -> bool:
             return False
         if any(hwnd not in before for hwnd, _pid, _title in wins):
             return True
-        time.sleep(0.15)
+        if stop is None:
+            time.sleep(0.15)
+        elif stop.wait(.1):
+            return False
     return False
 
 
-def _verify_navigation(host: str, timeout: float = 1.0) -> bool:
+def _verify_navigation(host: str, timeout: float = 1.0, stop=None) -> bool:
     """True if the foreground window title mentions `host` within
     `timeout`. Best-effort: browser titles vary, so False means
     unverified, not failed."""
@@ -513,7 +520,10 @@ def _verify_navigation(host: str, timeout: float = 1.0) -> bool:
             return False
         if title and needle in title.lower():
             return True
-        time.sleep(0.15)
+        if stop is None:
+            time.sleep(.15)
+        elif stop.wait(.1):
+            return False
     return False
 
 
@@ -747,7 +757,7 @@ def run_instant_task(task: str, ctx: actions.Context, overlay, *, speak=False) -
             except actions.ActionError as exc:
                 result = f"ERROR: {exc}"
             print(f"     -> {result}")
-            if result.startswith("ERROR"):
+            if actions.classify_result(result) in ("error", "fail", "refused"):
                 overlay.post_status(f"FAIL: {result}", severity="error")
                 return True
             if parsed.verb == "scroll" and not (ctx.dry_run or ctx.guide):
@@ -832,10 +842,29 @@ def _commands(deltas):
 
 def _planned_stream(client, planner, user_text, img, cancel):
     """Plan on the same image used to locate the target. Never execute planner prose."""
+    # An explicit, single-control instruction already gives the locator
+    # its target. Avoid a planner paraphrase that can change the label.
+    first = user_text.splitlines()[0] if user_text else ""
+    direct = re.fullmatch(
+        r'TASK: click (?:on )?(?:the )?([\w -]{1,60}?) (button|tab|control|menu item)[.!]?',
+        first, re.I)
+    if (direct and ("This is the initial screen." in user_text or first == user_text)
+            and "USER SPOKE" not in user_text
+            and not re.search(r"\b(?:and|then|after|before|or)\b", direct[1], re.I)):
+        label = direct[1].strip()
+        if label:
+            yield from _locate(client, "click", f'exact label "{label}" ({direct[2]})',
+                               img, cancel)
+            return
     if planner is None:
         yield from client.stream_vision(SYSTEM_PROMPT, user_text, img)
         return
-    with closing(planner.stream_vision(PLANNER_PROMPT, user_text, img)) as stream:
+    overview = img
+    # The planner describes labels. Preserve full resolution for the locator.
+    if img.width > 768 and getattr(planner, "base_url", "") == "direct":
+        overview = img.resize((768, max(1, round(768 * img.height / img.width))),
+                              Image.Resampling.LANCZOS)
+    with closing(planner.stream_vision(PLANNER_PROMPT, user_text, overview)) as stream:
         line = next((line.strip() for line, _ in _complete_lines(stream)
                      if line.strip() and not line.lstrip().startswith("\x60\x60\x60")), "")
     if cancel.is_set():
@@ -852,11 +881,17 @@ def _planned_stream(client, planner, user_text, img, cancel):
         return
     verb, description = match.groups()
     verb = "click" if verb.lower() == "target" else verb.lower()
+    yield from _locate(client, verb, description, img, cancel)
+
+
+def _locate(client, verb, description, img, cancel):
     width = min(client.max_image_width or img.width, img.width)
     limits = _coordinate_prompt(_normalized_coordinates(client.model), width,
                                 round(img.height * width / img.width))
     prompt = (f"TASK: {verb.capitalize()} this visible target: {description}\n"
               f"{limits}\nRespond with a single {verb} command.")
+    if cancel.is_set():
+        return
     with closing(client.stream_vision(SYSTEM_PROMPT, prompt, img)) as stream:
         cmd, scale = next(_commands(stream))
         if cmd.verb != verb:
@@ -1057,32 +1092,31 @@ class _FrameFeeder:
         if t is not None and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=2.0)
 
-    def latest(self, max_age: float | None = None):
+    def latest(self, max_age: float | None = None, *, after=0):
         """The freshest (img, origin), or None if there is none or it is
         older than `max_age` seconds."""
         with self._lock:
             slot = self._slot
-        if slot is None:
+        if slot is None or slot[2] < after:
             return None
         if max_age is not None and time.monotonic() - slot[2] > max_age:
             return None
-        return slot[0], slot[1]
+        return slot[0].copy(), slot[1]
 
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
+                started = time.monotonic()
                 img, origin = capture_screen(self._max_width)
                 with self._lock:
-                    self._slot = (img, origin, time.monotonic())
+                    self._slot = (img, origin, started)
             except Exception:  # noqa: BLE001 - main loop falls back
                 pass
             self._stop.wait(self._interval)
 
 
-def _decision_confirms(client, task: str, img, summary: str) -> bool:
-    """Second opinion on a claimed `done`, from a fast decision model.
-    Returns True (accept) on 'yes', on any unparseable answer, and on
-    any error — a failed check must never block a finished task."""
+def _decision_confirms(client, task: str, img, summary: str) -> bool | None:
+    """Distinguish a negative verdict from an unavailable checker."""
     try:
         text, _scale = client.chat_vision(
             "You are a strict checker. Answer only 'yes' or 'no'.",
@@ -1090,11 +1124,18 @@ def _decision_confirms(client, task: str, img, summary: str) -> bool:
             "Is the task visibly complete on this screen? Answer yes or no.",
             img)
     except Exception:  # noqa: BLE001
-        return True
-    return str(text or "").strip().lower().startswith("yes")
+        return None
+    verdict = str(text or "").strip().lower().rstrip(".!")
+    return {"yes": True, "no": False}.get(verdict)
 
 
 def _run_task(args, overlay, ctx):
+    from contextlib import ExitStack
+    with ExitStack() as resources:
+        return _task_loop(args, overlay, ctx, resources)
+
+
+def _task_loop(args, overlay, ctx, resources):
     task = args.task
     _perf_reset()
     plan = TaskPlan(task)
@@ -1123,6 +1164,13 @@ def _run_task(args, overlay, ctx):
     # instant alias-open is only a fallback, run after the model loop
     # if no new window appeared. Non-bare opens keep the model loop too.
     pending_open_fallback = None if args.mock else instant.open_name(task)
+    # Exact, already known names need no model search. Keep unfamiliar and
+    # compound requests on the normal observation path.
+    if (pending_open_fallback and getattr(args, "instant_known_apps", False)
+            and not getattr(args, "decision_model", None)
+            and pending_open_fallback in actions._APP_ALIASES
+            and run_instant_task(task, ctx, overlay, speak=getattr(args, "speak", False))):
+        return
     open_before = None
     if pending_open_fallback and live:
         try:
@@ -1135,14 +1183,8 @@ def _run_task(args, overlay, ctx):
             run_instant_task(task, ctx, overlay, speak=getattr(args, "speak", False)):
         return
 
-    # Background frame feed at the configured fps (default 1): the model
-    # is always fed a frame captured within the last second, even while
-    # a model call is still running. Falls back to direct capture when
-    # the slot is empty or stale.
+    # A cached capture is valid only if it began after the last action settled.
     feeder = None
-    if not args.mock and frame_interval > 0:
-        feeder = _FrameFeeder(args.max_image_width, frame_interval)
-        feeder.start()
 
     client = None
     normalized = False
@@ -1167,6 +1209,7 @@ def _run_task(args, overlay, ctx):
             planner_args = copy(args)
             planner_args.model = args.planner_model
             planner_args.gguf = None
+            planner_args.cuda_worker = False
             planner = make_client(planner_args)
             if str(getattr(args, "inference", "http")).lower() == "direct":
                 # A planner that cannot be resolved in-process (e.g. a speech
@@ -1187,6 +1230,7 @@ def _run_task(args, overlay, ctx):
             decision_args = copy(args)
             decision_args.model = args.decision_model
             decision_args.gguf = None
+            decision_args.cuda_worker = False
             decision_client = make_client(decision_args)
             if str(getattr(args, "inference", "http")).lower() == "direct":
                 try:
@@ -1198,6 +1242,11 @@ def _run_task(args, overlay, ctx):
                 except Exception:  # noqa: BLE001
                     decision_client = None
 
+    if not args.mock and frame_interval > 0:
+        feeder = _FrameFeeder(args.max_image_width, frame_interval)
+        feeder.start()
+        resources.callback(feeder.stop)
+    fresh_after = 0.0
     decision_rejections = 0  # decision-model 'no' answers this task
     pending_nav = None  # host from a typed URL, verified on next Enter
     pending_detail = False  # model asked for a full-resolution frame
@@ -1208,7 +1257,7 @@ def _run_task(args, overlay, ctx):
     blocked_repeats = 0
     terminal = None
     while step < args.max_steps and not overlay.stop_event.is_set():
-        if frame_interval > 0:
+        if frame_interval > 0 and not fresh_after:
             _gap = frame_interval - (time.monotonic() - last_frame_at)
             if _gap > 0 and overlay.stop_event.wait(_gap):
                 break
@@ -1220,6 +1269,9 @@ def _run_task(args, overlay, ctx):
             last_action = None
             blocked_repeats = 0
             voice_notes = (voice_notes + updates)[-4:]
+            pending_open_fallback = None
+            pending_crop, pending_detail = None, False
+            fresh_after = time.monotonic()
 
         # 1. Perceive (freshest feeder frame, else capture directly).
         # A `detail` / `crop` request from the previous step captures at
@@ -1227,6 +1279,7 @@ def _run_task(args, overlay, ctx):
         last_img = None  # kept for the decision-model check below
         focused = _foreground_id() if live else None
         _t_capture = time.perf_counter()
+        cropped = pending_crop is not None
         if args.mock:
             img, origin = Image.new("RGB", (640, 360)), (0, 0)
         elif pending_crop is not None:
@@ -1237,11 +1290,15 @@ def _run_task(args, overlay, ctx):
             pending_detail = False
             img, origin = capture_screen(0)  # native resolution
         else:
-            fed = feeder.latest(max_age=frame_interval * 1.5) if feeder else None
+            fed = None
+            if feeder:
+                age = frame_interval * 1.5
+                fed = feeder.latest(age, after=fresh_after) if fresh_after else feeder.latest(age)
             if fed is not None:
                 img, origin = fed
             else:
                 img, origin = capture_screen(args.max_image_width)
+        fresh_after = 0.0
         PERF["last_capture_ms"] = round((time.perf_counter() - _t_capture) * 1000, 1)
         last_img = img
         last_frame_at = time.monotonic()
@@ -1297,7 +1354,9 @@ def _run_task(args, overlay, ctx):
                          + (("\n\nVisible controls in the foreground "
                              "window (Win32 hierarchy probe; vision is "
                              "authoritative when they disagree):\n"
-                             + _uia.describe()) if getattr(args, "uia", False)
+                             + _uia.describe(focused, viewport=(
+                                 origin, screen_size, (1000, 1000) if normalized else
+                                 (sent_w - 1, sent_h - 1)))) if getattr(args, "uia", False)
                              and live else "")
                          + "\n\nRespond with command lines "
                            "(one command per line):")
@@ -1337,6 +1396,24 @@ def _run_task(args, overlay, ctx):
                             ctx.release_held()
                             history.append("Focus changed. Re-evaluate the current window.")
                             break
+                        if (cmd.verb in {"click", "double", "drag"} and not cropped
+                                and time.monotonic() - last_frame_at > 1.0):
+                            # Cold model starts and slow replies can outlive a page
+                            # transition even when the same window keeps focus.
+                            check, offset = capture_screen(args.max_image_width)
+                            _mask_overlay(check, offset, overlay)
+                            signature = _frame_hash(check)
+                            if (offset != origin or focused != _foreground_id() or
+                                    check.info.get("screen_size", check.size) != screen_size or
+                                    not (signature and cur_hash) or
+                                    (int(signature, 16) ^ int(cur_hash, 16)).bit_count() > 100):
+                                ctx.release_held()
+                                history.append("View changed during inference. Locate the target again.")
+                                fresh_after = time.monotonic()
+                                break
+                            if overlay.stop_event.is_set() or (guidance is not None and not guidance.empty()):
+                                ctx.release_held()
+                                break
                         if _inside_overlay(cmd, overlay):
                             raise InvalidReply("target covered by the agent overlay")
                         if (not screen_changed and cmd.verb in
@@ -1395,6 +1472,7 @@ def _run_task(args, overlay, ctx):
                         # A safety refusal is a decision, not a transient
                         # error: stop the task instead of retrying.
                         ctx.release_held()
+                        pending_open_fallback = None
                         terminal = "FAIL: Action declined. Stopped the task."
                         break
                     if outcome == "error":
@@ -1425,7 +1503,7 @@ def _run_task(args, overlay, ctx):
                             ctx.crop_request = None
                         plan.mark_progress(cmd.raw)
                         if live and before_hwnds is not None \
-                                and not _verify_window_appeared(before_hwnds):
+                                and not _verify_window_appeared(before_hwnds, stop=overlay.stop_event):
                             history.append("Verification: no new window "
                                            "appeared after open. The app may "
                                            "have opened into an existing "
@@ -1435,8 +1513,9 @@ def _run_task(args, overlay, ctx):
                                                 "window appeared", severity="info")
                         if live and cmd.verb == "type":
                             pending_nav = _nav_host_from_raw(cmd.raw)
-                        elif live and cmd.verb == "press" and pending_nav:
-                            if not _verify_navigation(pending_nav):
+                        elif (live and cmd.verb == "press" and pending_nav
+                              and cmd.raw.strip().lower() == "press enter"):
+                            if not _verify_navigation(pending_nav, stop=overlay.stop_event):
                                 history.append(f"Verification: foreground "
                                                f"title does not mention "
                                                f"{pending_nav} after navigation. "
@@ -1452,6 +1531,7 @@ def _run_task(args, overlay, ctx):
                             blocked_repeats = 0
                             if adaptive and cmd.verb != "wait":
                                 _wait_for_stability(overlay.stop_event, args.action_delay, overlay)
+                            fresh_after = time.monotonic()
                             # Never click a new page or accept a speculative "done"
                             # using a screenshot taken before this interaction.
                             # Mouse actions always re-observe first; keyboard
@@ -1473,7 +1553,7 @@ def _run_task(args, overlay, ctx):
                                     nxt = stream.peek()
                                     if nxt is None or nxt[0].verb in (
                                             "click", "double", "drag", "move",
-                                            "scroll"):
+                                            "scroll", "done"):
                                         break
             PERF["last_model_ms"] = round(
                 (time.perf_counter() - t_decide) * 1000, 1)
@@ -1486,6 +1566,9 @@ def _run_task(args, overlay, ctx):
             ctx.release_held()
             model_errors = 0
             consecutive_errors += 1
+            if planner is not None and not raw_lines and consecutive_errors >= 2:
+                planner = None
+                overlay.post_status("Planner returned unusable actions. Switching to vision.")
             if consecutive_errors >= 5:
                 terminal = "FAIL: No usable next action. Stopped."
                 overlay.post_status(terminal, severity="error")
@@ -1495,6 +1578,11 @@ def _run_task(args, overlay, ctx):
             overlay.post_status(f"Response stopped: {exc}", severity="error")
         except Exception as exc:
             ctx.release_held()
+            if planner is not None and not raw_lines:
+                planner = None
+                overlay.post_status("Planner unavailable. Continuing with the vision model.")
+                fresh_after = time.monotonic()
+                continue
             model_errors += 1
             history.append(f"ERROR: stream interrupted after {len(raw_lines)} commands. "
                            "Check the screen and avoid repeating completed actions.")
@@ -1528,20 +1616,36 @@ def _run_task(args, overlay, ctx):
             last_raw, repeat_count = None, 0
 
         # 4. Terminal states
-        if terminal or overlay.stop_event.is_set():
-            if (terminal and terminal.startswith("DONE:")
-                    and decision_client is not None
-                    and decision_rejections < 2 and last_img is not None
-                    and not _decision_confirms(decision_client, task, last_img,
-                                               terminal)):
+        if overlay.stop_event.is_set():
+            break
+        if terminal:
+            verdict = True
+            if terminal.startswith("DONE:") and decision_client is not None:
+                verdict = _decision_confirms(decision_client, task, last_img, terminal)
+                if overlay.stop_event.is_set():
+                    break
+                if verdict is None:
+                    pending_open_fallback = None
+                    terminal = "FAIL: Completion checker unavailable. Please check the result."
+                    overlay.post_status(terminal, severity="error")
+                    break
+            if not verdict:
                 # A fast decision model disagrees: keep going instead of
                 # accepting a premature done. Bounded to two rejections.
                 decision_rejections += 1
+                if decision_rejections > 2:
+                    pending_open_fallback = None
+                    terminal = "FAIL: Could not verify completion after three checks."
+                    overlay.post_status(terminal, severity="error")
+                    break
+                terminal = None
                 history.append("A second model checked and says the task "
                                "is not complete yet. Keep going.")
                 overlay.post_status("Not done yet — continuing",
                                     severity="info")
                 continue
+            if overlay.stop_event.is_set():
+                break
             if terminal and terminal.startswith("DONE:"):
                 summary = terminal[5:].strip()
                 print(f"\n[i] Task reported DONE: {summary}")
@@ -1566,7 +1670,8 @@ def _run_task(args, overlay, ctx):
     # or step limit) but no new window appeared since the task started.
     # Try the instant alias-open once, through the same safety gate.
     # Never on user stop or when the window set could not be captured.
-    if (pending_open_fallback and live and open_before is not None
+    if (pending_open_fallback and live
+            and open_before is not None
             and not overlay.stop_event.is_set()):
         try:
             windows = wininput.list_visible_windows()
@@ -1588,6 +1693,7 @@ def _run_task(args, overlay, ctx):
                     except Exception as exc:  # noqa: BLE001
                         result = f"ERROR: {exc}"
                     if actions.classify_result(result) == "ok":
+                        terminal = 'DONE: fallback'
                         overlay.post_status(
                             f"Opened {pending_open_fallback} (fallback)",
                             severity="done")
@@ -1595,9 +1701,6 @@ def _run_task(args, overlay, ctx):
                         overlay.post_status(
                             f"FAIL: could not open {pending_open_fallback}: "
                             f"{result}", severity="error")
-
-    if feeder is not None:
-        feeder.stop()
 
     # Direct clients stay cached (loaded) across tasks: unloading here
     # would force a ~minute reload on the next task. A second model
@@ -1628,7 +1731,7 @@ def make_args(task: str, dry_run: bool = False, mock: bool = False,
                  "confirmations", "adaptive_wait", "planner_model",
                  "coordinate_mode", "fps", "inference", "gguf",
                  "n_gpu_layers", "n_ctx", "main_gpu", "uia",
-                 "decision_model"):
+                 "decision_model", "cuda_worker", "instant_known_apps"):
         if name in cfg:
             setattr(args, name, cfg[name])
     if mode is not None:

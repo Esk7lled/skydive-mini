@@ -51,8 +51,7 @@ def _speaking_end(tail: float = 0.75) -> None:
 # ---------------- barge-in (user talks over the TTS) ----------------
 # Each speak() call captures the current generation. When the barge-in
 # watchdog hears the user talk over the agent, it bumps the generation,
-# which makes every in-flight _speak_blocking stop after its current
-# sentence. Sentence-granular interruption keeps this dependency-free.
+# which stops playback at the next word or sentence boundary.
 _tts_generation = 0
 _gen_lock = threading.Lock()
 
@@ -142,6 +141,8 @@ def _watch_bargein(gen: int) -> None:
         rms = (float(np.sqrt(np.mean(block.astype(np.float32) ** 2)))
                if len(block) else 0.0)
         now = time.monotonic()
+        if current_generation() != gen:
+            return
         if rms >= threshold:
             if state["voice_since"] is None:
                 state["voice_since"] = now
@@ -156,7 +157,7 @@ def _watch_bargein(gen: int) -> None:
         with sd.InputStream(device=input_device(), samplerate=16000, channels=1,
                             dtype="int16", callback=cb):
             # exit as soon as the TTS ends (normally or via barge-in)
-            while is_speaking() and not state["fired"]:
+            while current_generation() == gen and is_speaking() and not state["fired"]:
                 time.sleep(0.05)
     except Exception:  # noqa: BLE001 - barge-in is best-effort
         pass
@@ -208,6 +209,13 @@ def play_voice(text, cfg, gen=None):
             engine = pyttsx3.init()
             errors = []
             token = engine.connect("error", lambda name, exception: errors.append(exception))
+            # SAPI word events run on the playback thread. Stop mid-sentence
+            # without touching the COM engine from the audio callback.
+            def interrupt(name, location, length):
+                if gen is not None and current_generation() != gen:
+                    engine.stop()
+
+            words = engine.connect("started-word", interrupt)
             try:
                 if cfg.get("voice_id"):
                     engine.setProperty("voice", cfg["voice_id"])
@@ -223,10 +231,12 @@ def play_voice(text, cfg, gen=None):
                     if errors:
                         raise VoiceError("Voice playback failed.") from errors[0]
             finally:
+                engine.disconnect(words)
                 engine.disconnect(token)
                 engine.stop()
     finally:
-        _speaking_end()
+        interrupted = gen is not None and current_generation() != gen
+        _speaking_end(tail=.18 if interrupted else .75)
         pythoncom.CoUninitialize()
 
 
@@ -298,7 +308,18 @@ def _config() -> dict:
         return _cfg_cache
 
 
-def _get_whisper_model(name: str):
+def warm_cached_speech():
+    """Warm only previously downloaded weights. Never open the microphone."""
+    cfg = _config()
+    if (cfg.get("stt") or "whisper").lower() != "whisper":
+        return
+    try:
+        _get_whisper_model(cfg.get("whisper_model", DEFAULT_WHISPER_MODEL), offline=True)
+    except VoiceError:
+        pass  # Normal first use handles missing weights.
+
+
+def _get_whisper_model(name: str, *, offline=False):
     """Load (and cache) a faster-whisper model. First use downloads it
     from Hugging Face; afterwards it is served fully offline from the
     local cache."""
@@ -312,7 +333,7 @@ def _get_whisper_model(name: str):
                     "`pip install faster-whisper` or use --stt google") from e
             try:
                 _whisper_cache[name] = WhisperModel(name, device="cpu",
-                                                    compute_type="int8")
+                                                    compute_type="int8", local_files_only=offline)
             except Exception as e:  # noqa: BLE001
                 raise VoiceError(
                     f"could not load whisper model '{name}' "
@@ -370,7 +391,8 @@ def _transcribe_whisper(audio, samplerate: int, language: str | None,
         segments, _info = model.transcribe(
             np.asarray(audio, dtype=np.float32) / 32768.0,
             language=language,  # None = auto-detect
-            vad_filter=True, beam_size=1 if preview else 5)
+            vad_filter=True, beam_size=1 if preview or (
+                _config().get("fast_speech") and len(audio) < samplerate * 3) else 5)
         return " ".join(seg.text.strip() for seg in segments).strip()
     except Exception as e:  # noqa: BLE001
         raise VoiceError(f"whisper transcription failed: {e}") from e
@@ -420,7 +442,9 @@ class _SpeechGate:
             return None
         self.active.append(frame)
         self.quiet = 0 if voiced else self.quiet + 1
-        if self.quiet >= 21 or len(self.active) >= 600:
+        # Short instructions finish sooner. Keep a longer pause budget for dictation.
+        silence_frames = 15 if len(self.active) - self.quiet < 65 else 21
+        if self.quiet >= silence_frames or len(self.active) >= 600:
             audio = np.concatenate(self.active)
             self.reset()
             return audio, True
@@ -489,9 +513,13 @@ class ContinuousListener:
         import sounddevice as sd
         frames = queue.Queue(maxsize=300)
         gate = _SpeechGate()
+        fast = bool(_config().get("fast_speech"))
         overflow = threading.Event()
 
         def record(indata, count, timing, status):
+            if getattr(status, "input_overflow", False):
+                overflow.set()
+                return
             # Capture continues during decoding. Never block the audio callback.
             try:
                 frames.put_nowait(None if is_speaking() else indata[:, 0].copy())
@@ -514,13 +542,15 @@ class ContinuousListener:
                     gate.reset()
                     continue
                 # Skip stale previews when the decoder is catching up.
-                segment = gate.push(frame, self._partial is not None and frames.qsize() < 5)
+                # Avoid queuing an expensive preview ahead of a short final.
+                preview = self._partial is not None and frames.qsize() < 5
+                segment = gate.push(frame, preview and (not fast or len(gate.active) >= 65))
                 self.level = gate.level
                 if segment is None:
                     continue
                 audio, final = segment
                 try:
-                    self._decode(audio, final, stop)
+                    self._decode(audio, final, stop, overflow)
                 except VoiceError as exc:
                     if final:
                         self._report_error(str(exc))
@@ -528,7 +558,10 @@ class ContinuousListener:
                     if final and self._partial and stop is self._stop_evt:
                         self._partial("")
 
-    def _decode(self, audio, final, stop):
+        if overflow.is_set() and not stop.is_set():
+            raise VoiceError("audio dropped, please repeat your command")
+
+    def _decode(self, audio, final, stop, overflow=None):
         cfg = _config()
         engine = (cfg.get("stt") or "whisper").lower()
         language = cfg.get("language") or None  # "" = auto-detect
@@ -539,6 +572,8 @@ class ContinuousListener:
         else:
             return
         text = text.strip()
+        if overflow is not None and overflow.is_set():
+            return
         if stop.is_set() or len(text) < 2 or is_speaking() or is_echo_of_last_spoken(text):
             return
         if not final:

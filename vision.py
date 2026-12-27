@@ -44,9 +44,10 @@ class VisionClient:
         self.api_key = api_key or "not-needed"
         self.max_image_width = max_image_width
         self.timeout = timeout
+        self.http = requests
 
     def list_models(self) -> list[str]:
-        r = requests.get(f"{self.base_url}/models",
+        r = self.http.get(f"{self.base_url}/models",
                          headers=self._headers(), allow_redirects=False, timeout=15)
         _raise_with_body(r, self.api_key)
         return [m["id"] for m in r.json().get("data", [])]
@@ -101,7 +102,7 @@ class VisionClient:
 
     def chat_vision(self, system: str, user_text: str, img: Image.Image) -> tuple[str, float]:
         payload, scale = self._payload(system, user_text, img)
-        r = requests.post(self.url,
+        r = self.http.post(self.url,
                           headers=self._headers(), json=payload, allow_redirects=False,
                           timeout=self.timeout)
         reply = self._reply(r)
@@ -111,12 +112,12 @@ class VisionClient:
         """Yield (text delta, scale). Never retry after receiving any output."""
         payload, scale = self._payload(system, user_text, img)
         url = self.url
-        with requests.post(url, headers=self._headers(), json={**payload, "stream": True},
+        with self.http.post(url, headers=self._headers(), json={**payload, "stream": True},
                            stream=True, allow_redirects=False, timeout=(5, self.timeout)) as response:
             if response.status_code in (400, 415, 422, 501):
                 # Older compatible servers may reject the stream parameter.
                 response.close()
-                with requests.post(url, headers=self._headers(), json=payload, allow_redirects=False,
+                with self.http.post(url, headers=self._headers(), json=payload, allow_redirects=False,
                                    timeout=(5, self.timeout)) as fallback:
                     yield self._reply(fallback), scale
                 return

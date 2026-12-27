@@ -29,6 +29,7 @@ def _pointer(size):
 
     edge = points((0, 0), (30, 12), (19, 16), (28, 26), (22, 32),
                   (13, 21), (8, 31), (0, 0))
+    draw.line(edge, fill=(0, 139, 255, 145), width=round(9*scale), joint="curve")
     draw.polygon([(x, y + 3*scale) for x, y in edge], fill=(0, 6, 24, 155))
     image = image.filter(ImageFilter.GaussianBlur(2*scale))
     draw = ImageDraw.Draw(image)
@@ -36,7 +37,9 @@ def _pointer(size):
     draw.polygon(edge, fill=ON_COLOR)
     draw.polygon(points((2, 2), (26, 12), (16, 15), (22, 29),
                         (13, 18), (9, 26)), fill=ACCENT)
-    draw.polygon(points((2, 2), (16, 15), (26, 26), (22, 30)), fill="#178bf7")
+    draw.polygon(points((2, 2), (16, 15), (26, 26), (22, 30)), fill="#0966ee")
+    draw.polygon(points((2, 2), (13, 18), (9, 26)), fill="#0099f5")
+    draw.polygon(points((2, 2), (16, 15), (13, 18)), fill="#43edff")
     draw.polygon(points((2, 2), (26, 12), (16, 15)), fill="#cbfbff")
     return image.resize((size, size), Image.Resampling.LANCZOS)
 
@@ -49,10 +52,15 @@ def _feedback(pointer, progress, button):
     center = size / 2
     box = (center-radius, center-radius, center+radius, center+radius)
     color = GREEN_TEXT if button == "left" else ACCENT
-    halo = Image.new("RGBA", pointer.size)
+    halo = Image.new("RGBA", (size*2, size*2))
+    box = tuple(2*x for x in box)
     draw = ImageDraw.Draw(halo)
     draw.ellipse(box, fill=(70, 180, 255, int(45*(1-progress))), outline=color,
-                 width=max(1, round(3*(1-progress)*size/SIZE)))
+                 width=max(1, round(5*(1-progress)*size/SIZE)))
+    inset = radius*.52
+    draw.ellipse((box[0]+inset, box[1]+inset, box[2]-inset, box[3]-inset),
+                 outline=(210, 249, 255, 185), width=max(1, round(2*size/SIZE)))
+    halo = halo.resize(pointer.size, Image.Resampling.LANCZOS)
     halo.putalpha(halo.getchannel("A").point(lambda a: int(a*(1-progress))))
     halo.alpha_composite(pointer)
     return halo

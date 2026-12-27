@@ -2,7 +2,20 @@
 
 All notable changes to Skydive-mini are documented here.
 
-## Unreleased — 12-hour reliability & intelligence pass (2026-12-27)
+## [0.2.0] — Desktop redesign, local acceleration and reliability
+
+Skydive Mini 0.2.0 adds a redesigned launcher, a live voice panel, and optional GPU acceleration for local vision models.
+
+- Start a voice session or type a task from the new sidebar layout. Choose Background, Drive, or Guide mode.
+- Watch live speech previews, interrupt tasks, and track progress in the floating panel.
+- Use adaptive screen waits, fresh screenshots after actions, optional planning and verification models, and improved recovery from interrupted tasks.
+- Open known apps directly and inspect recent performance in Diagnostics.
+
+### Enable local acceleration
+
+Under **Settings → Behavior**, turn on local CUDA for the primary GGUF model and restart the app. This option uses a compatible LM Studio CUDA 12 backend already installed on your PC and a local vision model with its matching projector. The worker listens only on localhost. If startup fails, Skydive tries the built-in local runtime. GPU runtimes and model weights are separate downloads.
+
+Existing installations keep their own preferences. You can also enable faster speech recognition and direct opening of known apps in Behavior.
 
 ### Added
 - **Task planning** — multi-part tasks are tracked as subgoals; an early

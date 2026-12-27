@@ -46,4 +46,4 @@ Name: "{userdesktop}\Skydive Mini"; Filename: "{app}\skydive-mini.exe"; Tasks: d
 Name: "{userprograms}\Skydive Mini"; Filename: "{app}\skydive-mini.exe"; Tasks: startmenu
 
 [Run]
-Filename: "{app}\skydive-mini.exe"; Parameters: "--setup"; WorkingDir: "{app}"; StatusMsg: "Opening Skydive Mini Setup…"; Flags: nowait skipifsilent
+Filename: "{app}\skydive-mini.exe"; WorkingDir: "{app}"; StatusMsg: "Opening Skydive Mini…"; Flags: nowait skipifsilent

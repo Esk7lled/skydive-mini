@@ -75,6 +75,7 @@ def list_controls(hwnd=None, max_children: int = 40, max_depth: int = 2) -> list
     if not hwnd:
         return []
     out: list = []
+    seen = set()
 
     def visit(parent, depth):
         if len(out) >= max_children or depth > max_depth:
@@ -82,7 +83,9 @@ def list_controls(hwnd=None, max_children: int = 40, max_depth: int = 2) -> list
         children = []
 
         def _cb(child, _lparam):
-            children.append(child)
+            if child not in seen:
+                seen.add(child)
+                children.append(child)
             return True
 
         try:
@@ -113,14 +116,23 @@ def list_controls(hwnd=None, max_children: int = 40, max_depth: int = 2) -> list
     return out
 
 
-def describe(hwnd=None, max_children: int = 40) -> str:
+def describe(hwnd=None, max_children: int = 40, *, viewport=None) -> str:
     """One-line-per-control summary for the model prompt, or "" if there
-    is nothing usable. Coordinates are physical virtual-screen pixels."""
+    is nothing usable. The optional viewport maps pixels to model coordinates."""
     lines = []
     for c in list_controls(hwnd, max_children=max_children):
         rect = c["rect"]
+        if rect and viewport:
+            (ox, oy), (width, height), (mx, my) = viewport
+            left, top, right, bottom = rect
+            left, top = max(0, left-ox), max(0, top-oy)
+            right, bottom = min(width, right-ox), min(height, bottom-oy)
+            if left >= right or top >= bottom:
+                continue
+            rect = (round(left*mx/width), round(top*my/height),
+                    round(right*mx/width), round(bottom*my/height))
         where = f" at {rect}" if rect else ""
         state = "" if c["enabled"] else " (disabled)"
-        label = c["text"] or f"<{c['class']}>"
+        label = " ".join(c["text"].split())[:120] or f"<{c['class']}>"
         lines.append(f"- {label}{where}{state}")
     return "\n".join(lines)

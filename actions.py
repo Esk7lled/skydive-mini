@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ctypes
 import difflib
+import threading
 import json
 import os
 import sys
@@ -698,12 +699,16 @@ def atomic_write_json(path, obj) -> None:
         raise
 
 
-def _save_learned(learned: dict) -> None:
+_memory_lock = threading.RLock()
+
+
+def _save_learned(learned: dict) -> bool:
     try:
         atomic_write_json(_learned_path(),
                           {"version": MEMORY_VERSION, "aliases": learned})
-    except Exception:  # noqa: BLE001 - best-effort
-        pass
+    except OSError:
+        return False
+    return True
 
 
 def _sensitive_target(target: str) -> bool:
@@ -753,18 +758,22 @@ def add_learned_alias(name: str, target: str) -> bool:
     or sensitive-looking targets."""
     name = (name or "").strip().lower()
     target = (target or "").strip()
-    if not name or _sensitive_target(target):
+    if _sensitive_target(name) or _sensitive_target(target):
         return False
-    _LEARNED[name] = target
-    _APP_ALIASES[name] = target
-    _save_learned(_LEARNED)
-    return True
+    with _memory_lock:
+        if _LEARNED.get(name) == target:
+            return True
+        if not _save_learned({**_LEARNED, name: target}):
+            return False
+        _LEARNED[name] = target
+        _APP_ALIASES[name] = target
+        return True
 
 
-def clear_learned_aliases() -> None:
+def clear_learned_aliases() -> bool:
     """Forget every taught name and restore built-in mappings."""
-    for name in list(_LEARNED):
-        remove_learned_alias(name)
+    with _memory_lock:
+        return _forget(set(_LEARNED))
 
 
 def export_learned_aliases(path) -> None:
@@ -773,15 +782,22 @@ def export_learned_aliases(path) -> None:
                              "aliases": dict(_LEARNED)})
 
 
-def remove_learned_alias(name: str) -> None:
+def remove_learned_alias(name: str) -> bool:
     name = (name or "").strip().lower()
-    if name in _LEARNED:
+    with _memory_lock:
+        return _forget({name} & _LEARNED.keys())
+
+
+def _forget(names) -> bool:
+    if names and not _save_learned({k: v for k, v in _LEARNED.items() if k not in names}):
+        return False
+    for name in names:
         del _LEARNED[name]
         if name in _BUILTIN_ALIASES:
             _APP_ALIASES[name] = _BUILTIN_ALIASES[name]  # restore built-in
         else:
             _APP_ALIASES.pop(name, None)
-        _save_learned(_LEARNED)
+    return True
 
 
 def _resolve_app_name(name: str) -> str:
@@ -806,8 +822,7 @@ def _resolve_app_name(name: str) -> str:
                 target = _teach_hook(name)
             except Exception:  # noqa: BLE001
                 target = None
-            if target and target.strip():
-                add_learned_alias(name, target.strip())
+            if target and target.strip() and add_learned_alias(name, target.strip()):
                 return target.strip()
     return name
 

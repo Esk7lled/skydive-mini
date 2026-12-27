@@ -10,6 +10,7 @@ without any other changes.
 """
 
 import os
+import atexit
 import threading
 from pathlib import Path
 
@@ -239,6 +240,21 @@ class LocalModelClient:
 # instead of reloading it every time.
 _CACHE: dict = {}
 _CACHE_LOCK = threading.Lock()
+
+
+@atexit.register
+def _close_idle_clients():
+    """Release projectors while Python still has valid output streams."""
+    for client in tuple(_CACHE.values()):
+        # A cancelled native generation may still be unwinding on a daemon.
+        if not client._lock.acquire(blocking=False):
+            continue
+        try:
+            if client._llm is not None:
+                client._llm.close()
+                client._llm = client._handler = None
+        finally:
+            client._lock.release()
 
 
 def get_client(model: str, gguf: str | None = None, n_gpu_layers: int = -1,

@@ -10,7 +10,7 @@ import threading
 import requests
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 REPO = "Esk7lled/skydive-mini"
 RELEASES = "https://github.com/" + REPO + "/releases"
 INSTALLER = "Skydive-Mini-setup.exe"
@@ -60,7 +60,20 @@ def fetch(data, report):
     path = Path(tempfile.mkdtemp(prefix="skydive-update-")) / INSTALLER
     url = RELEASES + "/download/v" + data["version"] + "/" + INSTALLER
     stop = threading.Event()
-    download_file(url, path, data["size"], data["sha256"], stop, report)
+    # Resume a truncated transfer in the same private staging directory.
+    for attempt in range(3):
+        try:
+            download_file(url, path, data["size"], data["sha256"], stop, report)
+            break
+        except (requests.Timeout, requests.ConnectionError,
+                requests.exceptions.ChunkedEncodingError, requests.HTTPError) as exc:
+            response = getattr(exc, "response", None)
+            if attempt == 2 or (response is not None and response.status_code < 500):
+                raise
+        except ValueError as exc:
+            if attempt == 2 or not str(exc).startswith("Incomplete download"):
+                raise
+        stop.wait(.5 * 2**attempt)
     if digest(path, stop) != data["sha256"]:
         raise ValueError("Installer checksum mismatch")
     return path
@@ -85,11 +98,20 @@ class UpdateUI:
                 if data is None:
                     events.put(("offer", check()))
                 else:
+                    last_percent = -1
+
                     def progress(done):
+                        nonlocal last_percent
+                        percent = int(done * 100 / data["size"])
+                        if percent == last_percent:
+                            return
+                        last_percent = percent
                         app.post_status(f"Downloading update   {done / data['size']:.0%}")
                     events.put(("install", fetch(data, progress)))
+            except requests.RequestException:
+                events.put(("error", "offline" if data is None else "transfer"))
             except Exception:
-                events.put(("error", None))
+                events.put(("error", "verification"))
 
         def poll():
             if events.empty():
@@ -98,6 +120,8 @@ class UpdateUI:
             kind, data = events.get()
             self.busy = False
             if kind == "error":
+                if not manual and data == 'offline':
+                    return
                 app.post_status("Update unavailable or verification failed. Nothing installed.", "error")
             elif kind == "install":
                 if app._is_active():

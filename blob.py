@@ -6,9 +6,9 @@ import time
 import tkinter as tk
 
 from theme import (BG, SURFACE, FG, MUTED, BORDER, HOVER, UI_FONT, ACCENT,
-                   GREEN_TEXT, RED_TEXT, RED, RED_HI, mix)
+                   GREEN_TEXT, RED_TEXT, STOP, BLUE, mix)
 
-_KEY = "#ff00ff"
+_KEY = "#010203"
 _COLORS = {"Listening": ACCENT, "Working": "#a5b4fc", "Speaking": "#67e8f9",
            "Ready": MUTED, "Done": GREEN_TEXT, "Stopped": RED_TEXT,
            "Observing": "#38bdf8", "Acting": "#c084fc", "Waiting": "#fcd34d",
@@ -76,7 +76,7 @@ class BlobOverlay:
         r = 22
         edge = [r, 1, 324-r, 1, 323, 1, 323, r, 323, h-r, 323, h-1,
                 324-r, h-1, r, h-1, 1, h-1, 1, h-r, 1, r, 1, 1]
-        c.create_polygon(*map(p, edge), smooth=True, splinesteps=24, fill=SURFACE,
+        self._frame = c.create_polygon(*map(p, edge), smooth=True, splinesteps=24, fill=SURFACE,
                          outline=BORDER, width=p(1))
         if not self._compact:
             c.create_line(p(14), p(54), p(310), p(54), fill=BORDER)
@@ -88,6 +88,8 @@ class BlobOverlay:
                                      font=(UI_FONT, 11, "bold"))
         self._detail = c.create_text(p(230), p(27), anchor="e", fill=MUTED,
                                       font=(UI_FONT, 9))
+        self._wave = [c.create_line(0, 0, 1, 1, width=p(2.5), capstyle="round")
+                      for _ in range(15)]
         self._fold = c.create_oval(p(238), p(12), p(268), p(42), outline="")
         d = 3 if self._compact else -3
         c.create_line(p(248), p(27-d), p(253), p(27+d), p(258), p(27-d),
@@ -225,12 +227,13 @@ class BlobOverlay:
             box = self._box
             box.configure(state="normal")
             box.delete("1.0", "end")
-            # The transcript box shows only the assistant's replies.
-            # Live speech previews are shown by the mic meter, not here.
+            # A partial is transient and never enters reply history.
             lines = self._lines
             for index, line in enumerate(lines):
                 tag = "older" if index < len(lines)-1 else ""
                 box.insert("end", ("\n" if index else "") + line, tag)
+            if self._preview and not self._compact:
+                box.insert("end", ("\n" if lines else "") + self._preview, "preview")
             box.see("end")
             box.configure(state="disabled")
 
@@ -251,7 +254,9 @@ class BlobOverlay:
             state = "Speaking"
         color = _COLORS[state]
         stopped = not (running or listening)
-        detail = self._step if running else ("Start" if stopped else "Stop")
+        detail = self._step if running else ""
+        if self._hover == "button":
+            detail = "Start" if stopped else "Stop"
         c, p = self._canvas, self._px
         style = (state, detail, stopped, self._hover)
         if self._last_style != style:
@@ -259,9 +264,13 @@ class BlobOverlay:
             c.itemconfigure(self._title, text=state, fill=color)
             c.itemconfigure(self._detail, text=detail)
             c.itemconfigure(self._fold, fill=HOVER if self._hover == "fold" else SURFACE)
-            fill = mix(SURFACE, ACCENT, .22) if stopped else RED
+            c.itemconfigure(self._frame, outline=mix(BORDER, color, .48))
+            for i, bar in enumerate(self._wave):
+                c.itemconfigure(bar, state="hidden" if detail else "normal",
+                                fill=mix(SURFACE, color, .93 - abs(7-i)*.08))
+            fill = BLUE if stopped else STOP
             if self._hover == "button":
-                fill = mix(fill, ACCENT, .25) if stopped else RED_HI
+                fill = mix(fill, FG, .16)
             c.itemconfigure(self._button, fill=fill)
             c.itemconfigure(self._symbol, text="▶" if stopped else "■")
             for bar in self._bars:
@@ -270,10 +279,16 @@ class BlobOverlay:
         if state == "Speaking":
             level = .56 + .28 * math.sin(12*t)
         self._level += (level-self._level)*.45
+        if not detail:
+            for k, bar in enumerate(self._wave):
+                x = p(156 + 4.8*k)
+                amplitude = .5 + .5*math.sin(12*t - k*1.4)
+                h = p(1 + (1 - abs(7-k)/9) * (2 + min(1, self._level)*11) * amplitude)
+                c.coords(bar, x, p(27)-h, x, p(27)+h)
         for k, ring in enumerate(self._rings):
             r = 21 - 2*k + 1.2*self._level + .6*math.sin(3*t+k*.4)
             c.coords(ring, p(30-r), p(27-r), p(30+r), p(27+r))
-            c.itemconfigure(ring, fill=mix(BG, color, (.09, .16, .32, .12)[k]))
+            c.itemconfigure(ring, fill=mix(BG, color, (.12, .21, .46, .19)[k]))
         for k, bar in enumerate(self._bars):
             x = p(30 + (k-2)*4.2)
             base = (2, 4, 6, 4, 2)[k]
@@ -286,4 +301,5 @@ class BlobOverlay:
     def _tick(self):
         self._poll_text()
         self._draw()
-        self._job = self._top.after(40 if self._level > .02 else 65, self._tick)
+        active = self._level > .02 or self._hover in ("button", "fold")
+        self._job = self._top.after(33 if active else 80, self._tick)

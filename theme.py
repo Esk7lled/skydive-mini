@@ -6,24 +6,29 @@ hardcoding hex strings anywhere else.
 """
 
 # ---- core surfaces ----
-BG = "#0b0b10"        # window background
-SURFACE = "#16161d"   # cards / panels
-INPUT = "#18181b"     # entries / text boxes
-FG = "#e4e4e7"        # primary text
-MUTED = "#a1a1aa"     # secondary text
-DIM = "#71717a"        # hints (raised from #52525b for WCAG AA contrast)
-ZINC = "#3f3f46"      # neutral buttons (caret etc.)
+BG = "#080f1e"        # window background
+SURFACE = "#101c30"   # cards / panels
+INPUT = "#0a1425"     # entries / text boxes
+FG = "#f1f6ff"        # primary text
+MUTED = "#a7b9d3"     # secondary text
+DIM = "#879cb9"        # hints (raised from #52525b for WCAG AA contrast)
+ZINC = "#213657"      # neutral buttons (caret etc.)
 
+RAIL = "#0b1527"
+SELECTED = "#102f56"
+SKY = "#55bcff"
+GLOW = "#328cff"
+STOP = "#cb364e"
 # ---- semantic colours ----
 ACCENT = "#7dd3fc"    # cyan accent (titles, listening)
 GREEN = "#14532d"     # start / success
 RED = "#7f1d1d"       # stop / danger
-BLUE = "#1e3a8a"      # action buttons
+BLUE = "#1167ed"      # action buttons
 
 # hover variants (lighter than their base)
 GREEN_HI = "#1d6b3d"
 RED_HI = "#a12626"
-BLUE_HI = "#2a4cb0"
+BLUE_HI = "#277afe"
 ACCENT_HI = "#a5e2fd"
 
 # status-text colours (readable on BG)
@@ -33,8 +38,8 @@ AMBER_TEXT = "#fcd34d"
 
 FONT = "Consolas"
 UI_FONT = "Segoe UI"
-BORDER = "#343441"
-HOVER = "#262633"
+BORDER = "#263954"
+HOVER = "#182b48"
 ON_COLOR = "#ffffff"
 STATUS_COLORS = {
     "info": MUTED, "error": RED_TEXT,

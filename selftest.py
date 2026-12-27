@@ -1249,6 +1249,8 @@ def test_open_name():
 def _open_task_args(task, max_steps=3):
     import agent
     args = agent.make_args(task, headless=True, mode="background")
+    # Exercise model-first fallback independently of the user's speed profile.
+    args.instant_known_apps = False
     args.inference = "http"
     args.model, args.planner_model, args.action_delay = "qwen3-vl-2b", "", 0
     args.fps = 0
@@ -1528,7 +1530,11 @@ def test_preload_and_stt_defaults():
     assert wizard.recommend({}, {"ram_gb": 16})["whisper_model"] == "small"
     assert wizard.recommend({}, {"ram_gb": 8})["whisper_model"] == "small"
     assert wizard.recommend({}, {"ram_gb": 4})["whisper_model"] == "tiny"
-    cfg = json.loads(Path("config.json").read_text())
+    # The packaged app generates defaults through the wizard. A config in
+    # the launch directory may be a user's customized portable profile.
+    default_file = Path(__file__).with_name("config.json")
+    cfg = (json.loads(default_file.read_text()) if default_file.is_file()
+           else wizard.recommend({}, {"ram_gb": 16}))
     assert cfg["whisper_model"] == "small", cfg
     assert cfg.get("load_model_on_startup", True) is True
 
