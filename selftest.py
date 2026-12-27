@@ -491,7 +491,7 @@ def test_setup_wizard():
     rec = wizard.recommend({}, {"gguf_models": [], "lmstudio": True,
                                 "ram_gb": 8})
     check.assertEqual(rec["inference"], "http")
-    check.assertEqual(rec["whisper_model"], "base")   # >=8 GB RAM
+    check.assertEqual(rec["whisper_model"], "small")  # >=8 GB RAM
     # nothing detected -> safe defaults, never raises
     rec = wizard.recommend({}, {})
     check.assertEqual(rec["inference"], "http")
@@ -1497,6 +1497,46 @@ def test_leftover_utterances_not_lost():
     assert app._utterances.get_nowait() == "type hello"
 
 
+def test_preload_and_stt_defaults():
+    """Load-model-on-startup defaults on; STT defaults to `small`
+    (better accuracy than `base`) on 8 GB+ machines."""
+    import json
+    from pathlib import Path
+    import wizard
+    assert wizard.recommend({}, {})["load_model_on_startup"] is True
+    assert wizard.recommend({}, {"ram_gb": 16})["whisper_model"] == "small"
+    assert wizard.recommend({}, {"ram_gb": 8})["whisper_model"] == "small"
+    assert wizard.recommend({}, {"ram_gb": 4})["whisper_model"] == "tiny"
+    cfg = json.loads(Path("config.json").read_text())
+    assert cfg["whisper_model"] == "small", cfg
+    assert cfg.get("load_model_on_startup", True) is True
+
+
+def test_preload_warms_cached_client():
+    """_preload_model loads the direct client in the background and
+    reports readiness; it does nothing when the setting is off."""
+    import time
+    from unittest.mock import Mock, patch
+    import gui
+    app = gui.Launcher(lambda *a, **k: Mock())
+    client = Mock()
+    with patch.object(gui, "_read_config", return_value={}), \
+            patch("agent.make_client", return_value=client) as make_client:
+        app._preload_model()
+        for _ in range(50):
+            if client._ensure_loaded.called:
+                break
+            time.sleep(0.05)
+    make_client.assert_called_once()
+    client._ensure_loaded.assert_called_once()
+    with patch.object(gui, "_read_config",
+                      return_value={"load_model_on_startup": False}), \
+            patch("agent.make_client") as make_client2:
+        app._preload_model()
+        time.sleep(0.2)
+    make_client2.assert_not_called()
+
+
 def run_all() -> int:
     print("Skydive-mini self-test (headless — no mic, no model)\n")
     for name, fn in [
@@ -1556,6 +1596,8 @@ def run_all() -> int:
         ("cursor shown on keyboard actions", test_cursor_shown_on_keyboard_actions),
         ("mid-task utterance reaches prompt", test_mid_task_utterance_reaches_prompt),
         ("leftover utterances not lost", test_leftover_utterances_not_lost),
+        ("preload + STT defaults", test_preload_and_stt_defaults),
+        ("preload warms cached client", test_preload_warms_cached_client),
     ]:
         _check(name, fn)
 

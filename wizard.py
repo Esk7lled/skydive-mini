@@ -6,9 +6,10 @@ LANGUAGES = [(NAMES[c][0], c) for c in ORDER] + [("Auto-detect", "")]
 # (size, hint shown next to the radio button)
 WHISPER_SIZES = [
     ("tiny", "fastest, least accurate (~39 MB)"),
-    ("base", "balanced — good default (~74 MB)"),
-    ("small", "more accurate, slower (~244 MB)"),
-    ("medium", "most accurate, slowest (~769 MB)"),
+    ("base", "balanced (~74 MB)"),
+    ("small", "better accuracy — good default (~244 MB)"),
+    ("medium", "more accurate, slower (~769 MB)"),
+    ("large-v3-turbo", "best accuracy, slowest (~1.6 GB)"),
 ]
 
 
@@ -161,13 +162,9 @@ def recommend(cfg: dict, detected: dict) -> dict:
     gguf = detected.get("gguf_models") or []
     ram = float(detected.get("ram_gb") or 0.0)
 
-    # whisper size from RAM: bigger models need more memory
-    if ram >= 16:
-        whisper = "small"
-    elif ram >= 8:
-        whisper = "base"
-    else:
-        whisper = "tiny"
+    # whisper size from RAM: bigger models need more memory. Default
+    # to `small` (better accuracy than `base`) on anything with 8 GB+.
+    whisper = "small" if ram >= 8 else "tiny"
 
     # inference: direct if we found loadable GGUF files, else HTTP
     if gguf:
@@ -183,6 +180,7 @@ def recommend(cfg: dict, detected: dict) -> dict:
         "model": str(cfg.get("model") or model),
         "base_url": str(cfg.get("base_url") or "http://localhost:1234/v1"),
         "speak_outcome": bool(cfg.get("speak_outcome", True)),
+        "load_model_on_startup": bool(cfg.get("load_model_on_startup", True)),
         "confirmations": bool(cfg.get("confirmations", True)),
         "learn_mode": bool(cfg.get("learn_mode", True)),
         "barge_in": bool(cfg.get("barge_in", True)),

@@ -401,7 +401,7 @@ class SetupWizard:
         self.record_event = threading.Event()
         self.button(box, "▶   " + self.t["test"] + "   ·   3 s", self.record, pady=p(8), anchor="w")
         opts = self.frame(box, fill="x", pady=p(6))
-        for key, values in [("stt", ("whisper", "google")), ("whisper_model", ("tiny", "base", "small", "medium"))]:
+        for key, values in [("stt", ("whisper", "google")), ("whisper_model", ("tiny", "base", "small", "medium", "large-v3-turbo"))]:
             self.combo(opts, self.v[key], values, side="left", padx=p(4))
         self.label(opts, "Google  ·  online", 14, MUTED, side="left", padx=p(7))
         self.toggle(box, self.t["auto"], "detect")

@@ -252,8 +252,32 @@ class Launcher:
         # first run: offer the setup wizard once
         root.after(400, self._maybe_wizard)
 
+        # Preload the model before the user speaks, so the first task
+        # does not wait on a cold load. Background thread only.
+        root.after(600, self._preload_model)
+
         root.after(100, self._poll)
         root.mainloop()
+
+    def _preload_model(self) -> None:
+        """Warm the model in the background (setting: load_model_on_startup,
+        default on). Direct mode loads the GGUF into the shared cache;
+        HTTP mode just checks the server answers. Never blocks the GUI."""
+        if not _read_config().get("load_model_on_startup", True):
+            return
+        def warm():
+            try:
+                import agent
+                client = agent.make_client(self._build_args("warmup"))
+                ensure = getattr(client, "_ensure_loaded", None)
+                if callable(ensure):
+                    ensure()
+                else:
+                    client.list_models()
+                self.post_status("Model ready", "success")
+            except Exception as exc:  # noqa: BLE001
+                self.post_status(f"Model preload failed: {exc}", "error")
+        threading.Thread(target=warm, daemon=True).start()
 
     def _maybe_wizard(self) -> None:
         """Open the setup wizard on first launch (no `setup_done` key)."""
@@ -278,6 +302,7 @@ class Launcher:
             self._update_var.set(cfg.get("auto_update", True))
             self._planner_var.set(str(cfg.get("planner_model") or ""))
             self._inference_var.set(str(cfg.get("inference", "http")).lower())
+            self._preload_var.set(bool(cfg.get("load_model_on_startup", True)))
             self._bargein_var.set(bool(cfg.get("barge_in", True)))
             self._sounds_var.set(bool(cfg.get("sounds")))
             self._learn_var.set(bool(cfg.get("learn_mode")))
@@ -568,9 +593,9 @@ class Launcher:
         vrow.pack(fill="x", padx=16, pady=6)
         tk.Label(vrow, text="Whisper model", bg=BG, fg=MUTED,
                  font=(UI_FONT, 10)).pack(side="left")
-        self._whisper_var = tk.StringVar(value=_read_config().get("whisper_model", "base"))
-        ttk.Combobox(vrow, textvariable=self._whisper_var, width=10,
-                     values=("tiny", "base", "small", "medium"),
+        self._whisper_var = tk.StringVar(value=_read_config().get("whisper_model", "small"))
+        ttk.Combobox(vrow, textvariable=self._whisper_var, width=12,
+                     values=("tiny", "base", "small", "medium", "large-v3-turbo"),
                      state="readonly", font=(UI_FONT, 10)).pack(side="left", padx=8)
         tk.Button(vrow, text="Save", command=self._on_save_voice, bg=GREEN,
                   fg=ON_COLOR, font=(UI_FONT, 9, "bold"), relief="flat",
@@ -850,6 +875,15 @@ class Launcher:
         self._model_summary.pack(fill="x", pady=(6, 0))
         self._model_summary.bind("<Configure>", _wrap_label)
         self._show_active_model()
+        self._preload_var = tk.BooleanVar(
+            value=bool(_read_config().get("load_model_on_startup", True)))
+        tk.Checkbutton(mcard, text="Load model on startup (faster first task)",
+                       variable=self._preload_var,
+                       command=lambda: _save_config_key(
+                           "load_model_on_startup", self._preload_var.get()),
+                       bg=SURFACE, fg=FG, selectcolor=INPUT,
+                       activebackground=SURFACE, activeforeground=ACCENT,
+                       font=(UI_FONT, 9)).pack(anchor="w", pady=(6, 0))
 
         # two-state caret: ▶ collapsed / ▼ open
         crow = tk.Frame(mcard, bg=SURFACE)
