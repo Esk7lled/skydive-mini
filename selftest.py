@@ -914,6 +914,102 @@ def test_nav_unverified_feedback():
                for call in overlay.post_status.call_args_list)
 
 
+def test_coordinate_normalized_fixture():
+    """Six-button fixture on a 1920x1080 monitor at negative origin:
+    normalized 0-1000 coordinates must map into physical pixels."""
+    import agent
+    import commands
+    cases = [((0, 0), (-1920, 0)), ((1000, 1000), (-1, 1079)),
+             ((500, 500), (-960, 540)), ((250, 750), (-1440, 809)),
+             ((1000, 0), (-1, 0)), ((0, 1000), (-1920, 1079))]
+    for (nx, ny), (ex, ey) in cases:
+        cmd = commands.parse_line(f"click {nx} {ny}")
+        agent.scale_command(cmd, 1.0, origin=(-1920, 0), normalized=True,
+                            size=(1920, 1080))
+        assert (cmd.args["x"], cmd.args["y"]) == (ex, ey), (nx, ny, cmd.args)
+    # Out-of-grid normalized coordinates are rejected, not clamped.
+    try:
+        agent.scale_command(commands.parse_line("click 1001 500"), 1.0,
+                            origin=(0, 0), normalized=True, size=(1920, 1080))
+    except agent.InvalidReply:
+        pass
+    else:
+        raise AssertionError("1001 must be rejected")
+    # Drag endpoints map independently.
+    cmd = commands.parse_line("drag 0 0 1000 1000")
+    agent.scale_command(cmd, 1.0, origin=(-1920, 0), normalized=True,
+                        size=(1920, 1080))
+    assert (cmd.args["x1"], cmd.args["y1"], cmd.args["x2"], cmd.args["y2"]) == \
+        (-1920, 0, -1, 1079), cmd.args
+
+
+def test_coordinate_pixels_mode():
+    """A pixel-space model (scale 2.0 from a half-size capture) maps
+    through `scale` and rejects coordinates outside the capture."""
+    import agent
+    import commands
+    cmd = commands.parse_line("click 480 270")
+    agent.scale_command(cmd, 2.0, origin=(0, 0), normalized=False,
+                        size=(1920, 1080))
+    assert (cmd.args["x"], cmd.args["y"]) == (960, 540), cmd.args
+    try:
+        agent.scale_command(commands.parse_line("click 2000 10"), 2.0,
+                            origin=(0, 0), normalized=False, size=(1920, 1080))
+    except agent.InvalidReply:
+        pass
+    else:
+        raise AssertionError("off-capture pixel coordinate must be rejected")
+
+
+def test_capture_region_contract():
+    """capture_region reuses the capture contract: origin + screen_size
+    describe the region, so scale_command needs no special casing."""
+    from unittest.mock import patch
+    from PIL import Image
+    import agent
+    fake = Image.new("RGB", (640, 360))
+    with patch.object(agent, "_capture_scaled", return_value=fake) as scaled:
+        img, origin = agent.capture_region(-1920, 100, 1920, 1080, max_width=640)
+    assert origin == (-1920, 100)
+    assert img.info["screen_size"] == (1920, 1080)
+    assert scaled.call_args.args[0] == {"left": -1920, "top": 100,
+                                        "width": 1920, "height": 1080}
+    try:
+        agent.capture_region(0, 0, 0, 10)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("zero-size region must be rejected")
+
+
+def test_uia_probe():
+    """The Win32 hierarchy probe reports text/class/bounds and stays
+    bounded; it never raises on a hostile window tree."""
+    from unittest.mock import patch
+    import uia
+    children = {10: [11, 12], 11: [], 12: []}
+    texts = {11: "Save", 12: ""}
+    classes = {11: "Button", 12: "Edit"}
+    rects = {11: (10, 20, 110, 40), 12: (10, 50, 210, 70)}
+    def fake_enum(parent, cb, _lparam):
+        for child in children.get(parent, []):
+            cb(child, 0)
+        return True
+    import win32gui
+    with patch.object(win32gui, "EnumChildWindows", fake_enum), \
+            patch.object(win32gui, "GetWindowText", lambda h: texts.get(h, "")), \
+            patch.object(win32gui, "GetClassName", lambda h: classes.get(h, "")), \
+            patch.object(win32gui, "GetWindowRect", lambda h: rects.get(h, (0, 0, 0, 0))), \
+            patch.object(win32gui, "IsWindowVisible", lambda h: True), \
+            patch.object(win32gui, "IsWindowEnabled", lambda h: h != 12):
+        controls = uia.list_controls(10)
+        assert controls == [
+            {"text": "Save", "class": "Button", "rect": (10, 20, 110, 40), "enabled": True},
+            {"text": "", "class": "Edit", "rect": (10, 50, 210, 70), "enabled": False}], controls
+        assert "Save" in uia.describe(10)
+        assert uia.list_controls(999) == []  # unknown parent: no children, no crash
+
+
 def run_all() -> int:
     print("Skydive-mini self-test (headless — no mic, no model)\n")
     for name, fn in [
@@ -948,6 +1044,10 @@ def run_all() -> int:
         ("window-appeared verification", test_verify_window_appeared),
         ("open unverified feedback", test_open_unverified_feedback),
         ("navigation unverified feedback", test_nav_unverified_feedback),
+        ("normalized coordinate fixture", test_coordinate_normalized_fixture),
+        ("pixel-space coordinate mode", test_coordinate_pixels_mode),
+        ("capture_region contract", test_capture_region_contract),
+        ("Win32 hierarchy probe", test_uia_probe),
     ]:
         _check(name, fn)
 

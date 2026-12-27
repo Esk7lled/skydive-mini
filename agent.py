@@ -50,6 +50,7 @@ import actions
 import commands as cmd_mod
 import instant
 import typed_text
+import uia as _uia
 import wininput
 from overlay import Overlay
 from vision import VisionClient, extract_action_json
@@ -343,6 +344,29 @@ def capture_screen(max_width=0):
     # MSS.bgra copies the whole screen into an intermediate bytes object.
     img = Image.frombytes("RGB", shot.size, shot.raw, "raw", "BGRX")
     return img, (m["left"], m["top"])
+
+
+def capture_region(x: int, y: int, w: int, h: int, max_width: int = 0):
+    """Capture a sub-rectangle of the virtual desktop (physical pixels).
+    Same contract as `capture_screen`: returns (image, origin) with
+    `screen_size` set to the region size, so `scale_command` maps model
+    coordinates back into the region without any special casing. Used
+    for high-resolution crops when small text or a missed click needs
+    more detail than the full-monitor capture provides."""
+    if w <= 0 or h <= 0:
+        raise ValueError("capture_region needs a positive size")
+    monitor = {"left": x, "top": y, "width": w, "height": h}
+    if 0 < max_width < w:
+        try:
+            img = _capture_scaled(monitor, max_width)
+            img.info["screen_size"] = (w, h)
+            return img, (x, y)
+        except (ImportError, OSError, RuntimeError):
+            pass  # MSS fallback below
+    shot = _mss().grab(monitor)
+    img = Image.frombytes("RGB", shot.size, shot.raw, "raw", "BGRX")
+    img.info["screen_size"] = (w, h)
+    return img, (x, y)
 
 
 def _frame_hash(img) -> str:
@@ -1030,6 +1054,11 @@ def _run_task(args, overlay, ctx):
                          + (("\n\nUSER SPOKE (live instruction while you "
                             "work — adapt to it): "
                             + " | ".join(voice_notes)) if voice_notes else "")
+                         + (("\n\nVisible controls in the foreground "
+                             "window (Win32 hierarchy probe; vision is "
+                             "authoritative when they disagree):\n"
+                             + _uia.describe()) if getattr(args, "uia", False)
+                             and live else "")
                          + "\n\nRespond with command lines "
                            "(one command per line):")
         terminal = None
@@ -1252,13 +1281,13 @@ def make_args(task: str, dry_run: bool = False, mock: bool = False,
         model=None, api_key=None, max_steps=None, action_delay=None, adaptive_wait=True,
         history_size=None, max_image_width=None, voice_queue=None, planner_model=None,
         coordinate_mode=None, fps=None, inference=None, gguf=None,
-        n_gpu_layers=None, n_ctx=None, main_gpu=None)
+        n_gpu_layers=None, n_ctx=None, main_gpu=None, uia=False)
     cfg = load_config(Path(args.config))
     for name in ("base_url", "model", "api_format", "ask_files", "ask_commands", "max_image_width",
                  "max_steps", "action_delay", "history_size", "mode",
                  "confirmations", "adaptive_wait", "planner_model",
                  "coordinate_mode", "fps", "inference", "gguf",
-                 "n_gpu_layers", "n_ctx", "main_gpu"):
+                 "n_gpu_layers", "n_ctx", "main_gpu", "uia"):
         if name in cfg:
             setattr(args, name, cfg[name])
     if mode is not None:
