@@ -1386,6 +1386,68 @@ def test_safety_basic_actions_never_prompt():
     assert safety.check_command(commands.parse_line('type "4111111111111112"')).decision == "allow"
 
 
+def test_direct_client_cached():
+    """Direct clients are shared across tasks (no per-task model reload)
+    and keyed by their settings."""
+    import localmodel
+    localmodel._CACHE.clear()
+    a = localmodel.get_client("qwen3-vl-2b", n_ctx=4096)
+    b = localmodel.get_client("qwen3-vl-2b", n_ctx=4096)
+    c = localmodel.get_client("qwen3-vl-2b", n_ctx=8192)
+    assert a is b and a is not c
+    assert a.n_ctx == 4096 and c.n_ctx == 8192
+
+
+def test_max_tokens_bounded():
+    """Generation is capped at 256 tokens: command lines are short, and
+    1024-token CPU generation made every action take ~a minute."""
+    import sys
+    import types
+    from unittest.mock import patch, Mock
+    from pathlib import Path
+    from PIL import Image
+    import localmodel
+
+    captured = {}
+    class FakeLlama:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+        def create_chat_completion(self, **kwargs):
+            captured["completion"] = kwargs
+            if kwargs.get("stream"):
+                return iter([{"choices": [{"delta": {"content": "done ok"}}]}])
+            return {"choices": [{"message": {"content": "done ok"}}]}
+    fake_pkg = types.ModuleType("llama_cpp")
+    fake_pkg.Llama = FakeLlama
+    fake_fmt = types.ModuleType("llama_cpp.llama_chat_format")
+    fake_fmt.MTMDChatHandler = Mock(return_value=Mock())
+    fake_pkg.llama_chat_format = fake_fmt
+    client = localmodel.LocalModelClient("qwen3-vl-2b")
+    with patch.dict(sys.modules, {"llama_cpp": fake_pkg,
+                                  "llama_cpp.llama_chat_format": fake_fmt}), \
+            patch.object(localmodel, "find_gguf",
+                         return_value=Path("C:/models/qwen3-vl-2b.gguf")), \
+            patch.object(localmodel, "find_mmproj", return_value=None):
+        text, _scale = client.chat_vision("sys", "task", Image.new("RGB", (64, 64)))
+        assert text == "done ok"
+        assert captured["completion"]["max_tokens"] <= 256, captured["completion"]
+        list(client.stream_vision("sys", "task", Image.new("RGB", (64, 64))))
+        assert captured["completion"]["max_tokens"] <= 256, captured["completion"]
+
+
+def test_cursor_shown_on_keyboard_actions():
+    """Pressing keys or typing shows the agent cursor at the pointer."""
+    from unittest.mock import patch, Mock
+    import actions
+    import cursor
+    with patch.object(actions, "ctx_native", return_value=False), \
+            patch.object(actions.pyautogui, "hotkey"), \
+            patch.object(actions.pyautogui, "position", return_value=(123, 456)), \
+            patch.object(cursor.CURSOR, "moved") as moved:
+        actions._press("ctrl+s")
+    assert moved.call_args.args == (123, 456)
+
+
 def run_all() -> int:
     print("Skydive-mini self-test (headless — no mic, no model)\n")
     for name, fn in [
@@ -1440,6 +1502,9 @@ def run_all() -> int:
         ("open model fail then fallback", test_open_model_fail_then_fallback),
         ("non-open instant still fast", test_non_open_instant_still_fast),
         ("safety: basic actions never prompt", test_safety_basic_actions_never_prompt),
+        ("direct client cached across tasks", test_direct_client_cached),
+        ("generation token bound", test_max_tokens_bounded),
+        ("cursor shown on keyboard actions", test_cursor_shown_on_keyboard_actions),
     ]:
         _check(name, fn)
 

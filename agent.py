@@ -65,8 +65,10 @@ def make_client(args):
     """
     inference = str(getattr(args, "inference", "http") or "http").strip().lower()
     if inference == "direct":
-        from localmodel import LocalModelClient
-        return LocalModelClient(
+        # Shared, cached client: loading an 8B GGUF takes ~a minute, so
+        # tasks must reuse the loaded model instead of reloading it.
+        from localmodel import get_client
+        return get_client(
             args.model or "",
             gguf=getattr(args, "gguf", None),
             n_gpu_layers=int(getattr(args, "n_gpu_layers", None) or -1),
@@ -1387,16 +1389,9 @@ def _run_task(args, overlay, ctx):
                             f"FAIL: could not open {pending_open_fallback}: "
                             f"{result}", severity="error")
 
-    # Release in-process models so a second large model (or the next
-    # task's) can load without exhausting memory. HTTP clients hold no
-    # weights, so unload() is a no-op for them.
-    for _client in (client, planner):
-        unload = getattr(_client, "unload", None)
-        if callable(unload):
-            try:
-                unload()
-            except Exception:  # noqa: BLE001 - cleanup is best-effort
-                pass
+    # Direct clients stay cached (loaded) across tasks: unloading here
+    # would force a ~minute reload on the next task. A second model
+    # (planner) shares the same cache keyed by its own settings.
     if overlay.stop_event.is_set():
         print("\n[i] Stopped by user.")
     elif step >= args.max_steps and not terminal:

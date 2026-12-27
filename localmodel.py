@@ -168,7 +168,9 @@ class LocalModelClient:
 
     def unload(self) -> None:
         """Release the loaded model so a second large model can be loaded
-        without exhausting RAM/VRAM. Safe to call when nothing is loaded."""
+        without exhausting RAM/VRAM. Safe to call when nothing is loaded.
+        Note: unloading costs a full reload (~a minute for an 8B model),
+        so the agent keeps the client cached across tasks instead."""
         with self._lock:
             self._llm = None
             self._handler = None
@@ -205,7 +207,7 @@ class LocalModelClient:
         llm = self._ensure_loaded()
         with self._lock:
             reply = llm.create_chat_completion(
-                messages=messages, temperature=0.2, max_tokens=1024,
+                messages=messages, temperature=0.2, max_tokens=256,
                 stream=False)
         text = ""
         try:
@@ -220,7 +222,7 @@ class LocalModelClient:
         llm = self._ensure_loaded()
         with self._lock:
             stream = llm.create_chat_completion(
-                messages=messages, temperature=0.2, max_tokens=1024,
+                messages=messages, temperature=0.2, max_tokens=256,
                 stream=True)
             for chunk in stream:
                 try:
@@ -230,3 +232,26 @@ class LocalModelClient:
                     piece = ""
                 if piece:
                     yield piece, scale
+
+
+# Process-wide cache of direct clients, keyed by their settings. Loading
+# an 8B GGUF takes ~a minute, so tasks must reuse the loaded model
+# instead of reloading it every time.
+_CACHE: dict = {}
+_CACHE_LOCK = threading.Lock()
+
+
+def get_client(model: str, gguf: str | None = None, n_gpu_layers: int = -1,
+               n_ctx: int = 8192, max_image_width: int = 1280,
+               main_gpu: int | None = None, verbose: bool = False) -> LocalModelClient:
+    """Return the shared LocalModelClient for these settings, creating
+    (and loading lazily) it on first use."""
+    key = (model, gguf, n_gpu_layers, n_ctx, max_image_width, main_gpu, verbose)
+    with _CACHE_LOCK:
+        client = _CACHE.get(key)
+        if client is None:
+            client = LocalModelClient(model, gguf=gguf, n_gpu_layers=n_gpu_layers,
+                                      n_ctx=n_ctx, max_image_width=max_image_width,
+                                      main_gpu=main_gpu, verbose=verbose)
+            _CACHE[key] = client
+        return client

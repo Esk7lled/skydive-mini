@@ -307,6 +307,7 @@ def _button(button: str, down: bool) -> None:
 
 
 def _scroll(amount: int) -> None:
+    _show_cursor()
     if ctx_native():
         if not wininput.mouse_scroll(amount):
             raise ActionError("Windows rejected scrolling")
@@ -314,7 +315,19 @@ def _scroll(amount: int) -> None:
         pyautogui.scroll(amount)
 
 
+def _show_cursor() -> None:
+    """Show the agent cursor at the current pointer position, so it is
+    visible during keyboard-driven actions too (not only mouse moves)."""
+    try:
+        import cursor
+        x, y = pyautogui.position()
+        cursor.CURSOR.moved(int(x), int(y))
+    except Exception:  # noqa: BLE001 - cursor is cosmetic
+        pass
+
+
 def _press(keys: str) -> None:
+    _show_cursor()
     if ctx_native():
         if not wininput.press_combo(keys):
             raise ActionError(f"could not press {keys!r}")
@@ -323,6 +336,7 @@ def _press(keys: str) -> None:
 
 
 def _type(text: str) -> None:
+    _show_cursor()
     if ctx_native():
         if not wininput.type_string(text):
             _type_fallback(text)
