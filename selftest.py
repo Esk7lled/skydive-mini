@@ -1127,6 +1127,20 @@ def test_drive_search_uses_known_stores():
     assert app._found_models == ["C:/models/qwen3-vl-2b.gguf"]
 
 
+def test_blob_shows_only_reply():
+    """A heard utterance must not be echoed into the blob as 'You: ...' —
+    the blob shows only what the assistant responds with."""
+    from unittest.mock import Mock
+    import gui
+    app = gui.Launcher(None)
+    app._agent_running = False
+    app._blob = Mock()
+    app._on_voice("open notepad")
+    for call in app._blob.set_text.call_args_list:
+        assert not str(call.args[0]).startswith("You:"), call
+    assert app._utterances.get_nowait() == "open notepad"
+
+
 def run_all() -> int:
     print("Skydive-mini self-test (headless — no mic, no model)\n")
     for name, fn in [
@@ -1170,6 +1184,7 @@ def run_all() -> int:
         ("model capability flags", test_capability_flags),
         ("GPU settings reach Llama", test_gpu_settings_reach_client),
         ("drive search uses known stores", test_drive_search_uses_known_stores),
+        ("blob shows only the reply", test_blob_shows_only_reply),
     ]:
         _check(name, fn)
 

@@ -1067,8 +1067,8 @@ class Launcher:
             else:
                 self.post_status("No task is running", "info")
             return
-        if self._blob is not None:
-            self._blob.set_text(f"You: {text}")
+        # The blob shows only the assistant's reply (via _poll status),
+        # never the user's own words.
         if self._agent_running:
             self._voice_queue.put(text)
         else:
