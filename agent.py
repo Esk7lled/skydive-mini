@@ -1078,6 +1078,21 @@ class _FrameFeeder:
             self._stop.wait(self._interval)
 
 
+def _decision_confirms(client, task: str, img, summary: str) -> bool:
+    """Second opinion on a claimed `done`, from a fast decision model.
+    Returns True (accept) on 'yes', on any unparseable answer, and on
+    any error — a failed check must never block a finished task."""
+    try:
+        text, _scale = client.chat_vision(
+            "You are a strict checker. Answer only 'yes' or 'no'.",
+            f"Task: {task}\nThe agent claims: {summary}\n"
+            "Is the task visibly complete on this screen? Answer yes or no.",
+            img)
+    except Exception:  # noqa: BLE001
+        return True
+    return str(text or "").strip().lower().startswith("yes")
+
+
 def _run_task(args, overlay, ctx):
     task = args.task
     _perf_reset()
@@ -1131,6 +1146,7 @@ def _run_task(args, overlay, ctx):
     client = None
     normalized = False
     planner = None
+    decision_client = None
     # Apply an explicit coordinate-system override from config, if set.
     global _coord_mode_override
     _mode = str(getattr(args, "coordinate_mode", None) or "").strip().lower()
@@ -1164,7 +1180,24 @@ def _run_task(args, overlay, ctx):
                 except Exception:  # noqa: BLE001
                     planner = None
         print(f"[i] Using model: {args.model} via {client.base_url}")
+        decision_client = None
+        if getattr(args, "decision_model", None):
+            from copy import copy
+            decision_args = copy(args)
+            decision_args.model = args.decision_model
+            decision_args.gguf = None
+            decision_client = make_client(decision_args)
+            if str(getattr(args, "inference", "http")).lower() == "direct":
+                try:
+                    from localmodel import find_gguf
+                    if find_gguf(args.decision_model) is None:
+                        print(f"[!] Decision model {args.decision_model!r} has no "
+                              "GGUF on disk; running without it.")
+                        decision_client = None
+                except Exception:  # noqa: BLE001
+                    decision_client = None
 
+    decision_rejections = 0  # decision-model 'no' answers this task
     pending_nav = None  # host from a typed URL, verified on next Enter
     pending_detail = False  # model asked for a full-resolution frame
     pending_crop = None  # (x1, y1, x2, y2) physical pixels to zoom into
@@ -1190,6 +1223,7 @@ def _run_task(args, overlay, ctx):
         # 1. Perceive (freshest feeder frame, else capture directly).
         # A `detail` / `crop` request from the previous step captures at
         # full resolution instead of the downscaled feed.
+        last_img = None  # kept for the decision-model check below
         focused = _foreground_id() if live else None
         _t_capture = time.perf_counter()
         if args.mock:
@@ -1208,6 +1242,7 @@ def _run_task(args, overlay, ctx):
             else:
                 img, origin = capture_screen(args.max_image_width)
         PERF["last_capture_ms"] = round((time.perf_counter() - _t_capture) * 1000, 1)
+        last_img = img
         last_frame_at = time.monotonic()
         screen_size = img.info.get("screen_size", img.size)
         _mask_overlay(img, origin, overlay)
@@ -1493,6 +1528,19 @@ def _run_task(args, overlay, ctx):
 
         # 4. Terminal states
         if terminal or overlay.stop_event.is_set():
+            if (terminal and terminal.startswith("DONE:")
+                    and decision_client is not None
+                    and decision_rejections < 2 and last_img is not None
+                    and not _decision_confirms(decision_client, task, last_img,
+                                               terminal)):
+                # A fast decision model disagrees: keep going instead of
+                # accepting a premature done. Bounded to two rejections.
+                decision_rejections += 1
+                history.append("A second model checked and says the task "
+                               "is not complete yet. Keep going.")
+                overlay.post_status("Not done yet — continuing",
+                                    severity="info")
+                continue
             if terminal and terminal.startswith("DONE:"):
                 summary = terminal[5:].strip()
                 print(f"\n[i] Task reported DONE: {summary}")
@@ -1571,13 +1619,15 @@ def make_args(task: str, dry_run: bool = False, mock: bool = False,
         model=None, api_key=None, max_steps=None, action_delay=None, adaptive_wait=True,
         history_size=None, max_image_width=None, voice_queue=None, planner_model=None,
         coordinate_mode=None, fps=None, inference=None, gguf=None,
-        n_gpu_layers=None, n_ctx=None, main_gpu=None, uia=False)
+        n_gpu_layers=None, n_ctx=None, main_gpu=None, uia=False,
+        decision_model=None)
     cfg = load_config(Path(args.config))
     for name in ("base_url", "model", "api_format", "ask_files", "ask_commands", "max_image_width",
                  "max_steps", "action_delay", "history_size", "mode",
                  "confirmations", "adaptive_wait", "planner_model",
                  "coordinate_mode", "fps", "inference", "gguf",
-                 "n_gpu_layers", "n_ctx", "main_gpu", "uia"):
+                 "n_gpu_layers", "n_ctx", "main_gpu", "uia",
+                 "decision_model"):
         if name in cfg:
             setattr(args, name, cfg[name])
     if mode is not None:
@@ -1659,6 +1709,9 @@ def main() -> None:
     p.add_argument("--selftest", action="store_true",
                    help="run the headless self-test suite and exit "
                         "(parser, resolver, clipboard, mock agent)")
+    p.add_argument("--mcp", action="store_true",
+                   help="run as an MCP server over stdio (tools: run_task, "
+                        "task_status, stop, observe, instant, status)")
     p.add_argument("--speak", action="store_true",
                    help="speak the final outcome aloud (text-to-speech)")
     cli = p.parse_args()
@@ -1666,6 +1719,11 @@ def main() -> None:
     if cli.selftest:
         import selftest
         sys.exit(selftest.run_all())
+
+    if cli.mcp:
+        import mcp_server
+        mcp_server.serve()
+        return
 
     if cli.stt_selftest:
         import voice

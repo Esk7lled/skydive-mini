@@ -264,6 +264,7 @@ permissions, discovery, and update-signature integrity.
 | `inference` | `direct` | `direct` (in-process GGUF) or `http` (server) |
 | `gguf` | `""` | Explicit `.gguf` path for direct mode |
 | `planner_model` | `""` | Optional second vision model for planning (off by default) |
+| `decision_model` | `""` | Optional fast model that double-checks claimed `done` results (off by default) |
 | `coordinate_mode` | `auto` | Force the coordinate system: `auto` (name heuristic), `normalized` (model emits 0–1000), or `pixels` (model emits real pixels). Set this if clicks land in the wrong place with a model whose coordinate space differs from its name |
 | `api_format` | `openai` | OpenAI-compatible or `anthropic` Messages format |
 | `auto_update` | `true` | Check GitHub for signed releases at startup |

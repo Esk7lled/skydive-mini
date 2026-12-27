@@ -1776,6 +1776,132 @@ def test_duplicate_type_blocked():
     assert [call.args[0].verb for call in execute.call_args_list] == ["type", "done"]
 
 
+def test_mcp_protocol():
+    """MCP JSON-RPC: initialize, tools/list, ping, unknown method, and
+    notifications get no reply."""
+    import mcp_server
+    resp = mcp_server.handle_request(
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    assert resp["result"]["serverInfo"]["name"] == "skydive-mini"
+    assert resp["result"]["capabilities"]["tools"] == {}
+    resp = mcp_server.handle_request(
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    names = [t["name"] for t in resp["result"]["tools"]]
+    assert names == ["run_task", "task_status", "stop", "observe",
+                     "instant", "status"], names
+    assert mcp_server.handle_request(
+        {"jsonrpc": "2.0", "id": 3, "method": "ping"})["result"] == {}
+    assert mcp_server.handle_request(
+        {"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+    resp = mcp_server.handle_request(
+        {"jsonrpc": "2.0", "id": 4, "method": "nope"})
+    assert resp["error"]["code"] == -32601
+
+
+def test_mcp_run_task_async():
+    """run_task returns immediately with a task_id; task_status polls
+    to completion."""
+    import json
+    import time
+    from unittest.mock import patch
+    import mcp_server
+
+    def fake_run_agent(args, overlay):
+        overlay.post_status("working", severity="info")
+        time.sleep(0.05)
+        overlay.post_status("DONE: ok", severity="done")
+
+    with patch("agent.run_agent", side_effect=fake_run_agent):
+        resp = mcp_server.handle_request(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "run_task",
+                        "arguments": {"task": "do a thing"}}})
+        text = resp["result"]["content"][0]["text"]
+        task_id = text.split()[1]
+        assert text.startswith("Task ") and text.endswith("started.")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            resp = mcp_server.handle_request(
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                 "params": {"name": "task_status",
+                            "arguments": {"task_id": task_id}}})
+            if json.loads(resp["result"]["content"][0]["text"])["status"] == "done":
+                break
+            time.sleep(0.02)
+        else:
+            raise AssertionError("task did not finish")
+        resp = mcp_server.handle_request(
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+             "params": {"name": "task_status",
+                        "arguments": {"task_id": "missing"}}})
+        assert resp["result"]["isError"] is True
+
+
+def test_mcp_observe_and_status():
+    """observe returns an image + foreground title; status reports config."""
+    from unittest.mock import patch
+    from PIL import Image
+    import mcp_server
+    with patch.object(mcp_server.agent, "capture_screen",
+                      return_value=(Image.new("RGB", (64, 48)), (0, 0))), \
+            patch.object(mcp_server.agent, "_foreground_window",
+                         return_value=("Notepad", 1)):
+        resp = mcp_server.handle_request(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "observe", "arguments": {}}})
+        content = resp["result"]["content"]
+        assert content[0]["text"] == "Foreground window: Notepad"
+        assert content[1]["type"] == "image" and content[1]["mimeType"] == "image/png"
+    with patch("preferences.read", return_value={"model": "qwen3-vl-2b",
+                                                 "inference": "direct"}):
+        resp = mcp_server.handle_request(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+             "params": {"name": "status", "arguments": {}}})
+        assert "qwen3-vl-2b" in resp["result"]["content"][0]["text"]
+
+
+def test_decision_model_rejects_done():
+    """A decision model that says 'no' keeps the task going; 'yes'
+    accepts the done."""
+    from unittest.mock import patch, Mock
+    import threading
+    import agent
+    import actions
+    from PIL import Image
+
+    # Single-part task, so the planner's early-done rejection does not
+    # consume the first step before the decision check runs.
+    args = agent.make_args("open notepad", headless=True, mode="background")
+    args.inference = "http"
+    args.model, args.planner_model, args.action_delay = "qwen3-vl-2b", "", 0
+    args.fps = 0
+    args.max_steps = 3
+    args.decision_model = "decision-model"
+    ctx = actions.Context(native=False, dry_run=True)
+    overlay = Mock(stop_event=threading.Event())
+    frame = Image.new("RGB", (1280, 720))
+    replies = ["done early", "done verified"]
+    def stream(*unused):
+        yield replies.pop(0), 1.0
+    main_client = Mock()
+    main_client.base_url = "http://localhost:1234/v1"
+    main_client.stream_vision = stream
+    decision_client = Mock()
+    decision_client.chat_vision.side_effect = [("no", 1.0), ("yes", 1.0)]
+    def fake_make_client(a):
+        return decision_client if a.model == "decision-model" else main_client
+    with patch.object(agent, "make_client", side_effect=fake_make_client), \
+            patch.object(agent, "resolve_model", return_value="qwen3-vl-2b"), \
+            patch.object(agent, "capture_screen", return_value=(frame, (0, 0))), \
+            patch.object(agent, "_foreground_id", return_value=1), \
+            patch.object(actions, "execute_command", return_value="DONE: ok") as execute:
+        agent._run_task(args, overlay, ctx)
+    assert execute.call_count == 2  # both dones were executed, first rejected
+    assert any("Not done yet" in str(call)
+               for call in overlay.post_status.call_args_list)
+    assert decision_client.chat_vision.call_count == 2
+
+
 def run_all() -> int:
     print("Skydive-mini self-test (headless — no mic, no model)\n")
     for name, fn in [
@@ -1846,6 +1972,10 @@ def run_all() -> int:
         ("type_string order", test_type_string_order),
         ("long type pastes", test_long_type_pastes),
         ("duplicate type blocked", test_duplicate_type_blocked),
+        ("MCP protocol", test_mcp_protocol),
+        ("MCP run_task async", test_mcp_run_task_async),
+        ("MCP observe + status", test_mcp_observe_and_status),
+        ("decision model rejects done", test_decision_model_rejects_done),
     ]:
         _check(name, fn)
 
