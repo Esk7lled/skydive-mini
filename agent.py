@@ -978,6 +978,50 @@ class _Peekable:
         return self._pending
 
 
+def _process_is(pid, exe: str) -> bool:
+    try:
+        return wininput._process_name(pid).lower() == exe.lower()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _process_is_any(windows, exe: str) -> bool:
+    return any(_process_is(pid, exe) for _h, pid, _t in windows)
+
+
+def _window_looks_like(name: str, windows, before: set) -> bool:
+    """True if a NEW window looks like the app `name` asked for — not
+    just any window. Resolved .exe aliases match by process name, URLs
+    by domain in the title, unresolved names by the last significant
+    word in a title ("python idle" -> "idle"). Uses the alias dict
+    directly: no fuzzy matching and no teach dialog."""
+    new = [w for w in windows if w[0] not in before]
+    if not new:
+        return False
+    key = (name or "").strip().strip('"').lower()
+    target = actions._APP_ALIASES.get(key, name or "").lower()
+    if target.endswith(".exe"):
+        exe = target.rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
+        return any(_process_is(pid, exe) for _h, pid, _t in new)
+    if target.startswith(("http://", "https://")):
+        host = target.split("://", 1)[1].split("/")[0]
+        # Browser titles say "YouTube", not the full host: match any
+        # meaningful host label ("youtube", "google") in a title.
+        labels = [p for p in host.split(".") if len(p) >= 4 and p != "www"]
+        return any(label in title.lower()
+                   for label in labels for _h, _p, title in new)
+    # Bare name (e.g. "notepad", "python idle"): match by process name
+    # (target + ".exe") or by the last significant word in a title.
+    if _process_is_any(new, target + ".exe"):
+        return True
+    words = [w for w in re.findall(r"[a-z0-9]+", key)
+             if len(w) >= 3 and w not in TaskPlan._STOPWORDS]
+    if not words:
+        return False
+    token = words[-1]
+    return any(token in title.lower() for _h, _p, title in new)
+
+
 def _run_task(args, overlay, ctx):
     task = args.task
     _perf_reset()
@@ -1109,9 +1153,14 @@ def _run_task(args, overlay, ctx):
             limits = _coordinate_prompt(normalized, sent_w, sent_h)
             user_text = (f"TASK: {task}{_multi_part_note(task)}"
                          + ((f"\n\nTo open it, search with the keyboard: "
-                             "press win, type the name, wait, press enter. "
-                             "Only use the `open` command if the search "
-                             "does not find it.")
+                             "press win, type the name, wait, then LOOK at "
+                             "the search results. Click the result that "
+                             "matches the app you want — do not press "
+                             "Enter blindly, the top result may be a "
+                             "different program. If no result matches, "
+                             "try a shorter or different name (e.g. "
+                             "'idle' for 'python idle'), then use the "
+                             "`open` command as a last resort.")
                             if pending_open_fallback else "")
                          + f"\n\n{limits}\n\n"
                          + ("This is the initial screen.\n\n" if step == 1 else
@@ -1278,6 +1327,12 @@ def _run_task(args, overlay, ctx):
                                 if cmd.verb in ("click", "double", "drag",
                                                 "scroll", "open"):
                                     break
+                                if pending_open_fallback and cmd.verb == "type":
+                                    # Re-observe after typing for opens so
+                                    # the model sees the search results and
+                                    # clicks the right one instead of
+                                    # pressing Enter blindly.
+                                    break
                                 if cmd.verb in ("press", "wait", "type", "move",
                                                 "hold", "release"):
                                     nxt = stream.peek()
@@ -1366,11 +1421,15 @@ def _run_task(args, overlay, ctx):
     if (pending_open_fallback and live and open_before is not None
             and not overlay.stop_event.is_set()):
         try:
-            appeared = any(w[0] not in open_before
-                           for w in wininput.list_visible_windows())
+            windows = wininput.list_visible_windows()
         except Exception:  # noqa: BLE001
-            appeared = True  # cannot tell: do not risk a duplicate open
-        if not appeared:
+            windows = None
+        # Fall back only when the right app did not open — a new window
+        # of the wrong program (e.g. Python instead of IDLE) counts as
+        # not opened. If the window set cannot be read, do not risk a
+        # duplicate open.
+        if windows is not None and not _window_looks_like(
+                pending_open_fallback, windows, open_before):
             lines = instant.match(task)
             if lines:
                 parsed = cmd_mod.parse_line(lines[0])

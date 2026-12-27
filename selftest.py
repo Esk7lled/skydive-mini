@@ -1256,22 +1256,21 @@ def _open_task_args(task, max_steps=3):
     return args
 
 
-def test_open_model_chain_not_broken():
-    """A bare `open` goes through the model; a keyboard chain
-    (press win -> type -> press enter) in one response runs without
-    re-observing between keypresses, and no fallback runs when a
-    window appeared."""
+def test_open_type_reobserves():
+    """For bare opens, typing re-observes so the model sees the search
+    results and clicks the right one instead of pressing Enter blindly."""
     from unittest.mock import patch, Mock
     import threading
     import agent
     import actions
     from PIL import Image
 
-    args = _open_task_args("open notepad")
+    args = _open_task_args("open python idle")
     ctx = actions.Context(native=False)  # live (not dry-run)
     overlay = Mock(stop_event=threading.Event())
     frame = Image.new("RGB", (1280, 720))
-    replies = ['press win\ntype "notepad"\npress enter', "done opened"]
+    replies = ['press win\ntype "python idle"\npress enter',
+               "click 500 300\n", "done opened"]
     def stream(*unused):
         yield replies.pop(0), 1.0
     with patch.object(agent, "run_instant_task", return_value=True) as instant_run, \
@@ -1279,17 +1278,39 @@ def test_open_model_chain_not_broken():
             patch.object(agent, "_foreground_id", return_value=1), \
             patch.object(agent.VisionClient, "stream_vision", stream), \
             patch.object(agent.wininput, "list_visible_windows",
-                         side_effect=[[], [(2, 100, "Notepad")]]), \
+                         side_effect=[[], [(2, 100, "IDLE (Python 3.14)")]]), \
             patch.object(actions, "execute_command",
-                         side_effect=["ok", "ok", "ok", "DONE: opened"]) as execute:
+                         side_effect=["ok", "ok", "clicked (500, 300)",
+                                      "DONE: opened"]) as execute:
         agent._run_task(args, overlay, ctx)
     instant_run.assert_not_called()  # model first, not instant
+    # The blind Enter from reply 1 was discarded; the model clicked the
+    # result it saw on the re-observed screen instead.
     assert [call.args[0].verb for call in execute.call_args_list] == [
-        "press", "type", "press", "done"]
-    assert execute.call_args_list[0].args[0].args["keys"] == "win"
-    assert execute.call_args_list[1].args[0].args["text"] == "notepad"
+        "press", "type", "click", "done"]
+    assert execute.call_args_list[1].args[0].args["text"] == "python idle"
     assert not any("fallback" in str(call)
                    for call in overlay.post_status.call_args_list)
+
+
+def test_window_looks_like():
+    """Post-loop open verification: the right app, not just any window."""
+    from unittest.mock import patch
+    import agent
+    import wininput
+    # .exe alias: match by process name.
+    with patch.object(wininput, "_process_name", return_value="notepad.exe"):
+        assert agent._window_looks_like("notepad", [(2, 100, "Untitled")], set())
+    with patch.object(wininput, "_process_name", return_value="python.exe"):
+        assert not agent._window_looks_like("notepad", [(2, 100, "Untitled")], set())
+    # URL alias: match by domain in the title.
+    assert agent._window_looks_like("youtube", [(2, 100, "YouTube - Chrome")], set())
+    assert not agent._window_looks_like("youtube", [(2, 100, "Untitled")], set())
+    # Unresolved name: last significant word in the title.
+    assert agent._window_looks_like("python idle", [(2, 100, "IDLE (Python 3.14)")], set())
+    assert not agent._window_looks_like("python idle", [(2, 100, "Python 3.14 (64-bit)")], set())
+    # No new window -> not opened.
+    assert not agent._window_looks_like("notepad", [(1, 100, "Notepad")], {1})
 
 
 def test_open_no_window_then_fallback():
@@ -1586,7 +1607,8 @@ def run_all() -> int:
         ("conversational fast-path", test_converse),
         ("greeting does not start agent", test_greeting_does_not_start_agent),
         ("open_name detection", test_open_name),
-        ("open model chain not broken", test_open_model_chain_not_broken),
+        ("open type re-observes", test_open_type_reobserves),
+        ("window looks like requested app", test_window_looks_like),
         ("open no window then fallback", test_open_no_window_then_fallback),
         ("open model fail then fallback", test_open_model_fail_then_fallback),
         ("non-open instant still fast", test_non_open_instant_still_fast),
